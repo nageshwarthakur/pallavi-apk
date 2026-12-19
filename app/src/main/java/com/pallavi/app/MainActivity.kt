@@ -41,7 +41,7 @@ class MainActivity : Activity() {
         quality.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, options)
 
         if (intent?.action == Intent.ACTION_SEND) {
-            intent.getStringExtra(Intent.EXTRA_TEXT)?.let { linkBox.setText(it.trim()) }
+            intent.getStringExtra(Intent.EXTRA_TEXT)?.let { linkBox.setText(extractUrl(it)) }
         }
 
         button.isEnabled = false
@@ -50,27 +50,72 @@ class MainActivity : Activity() {
             try {
                 YoutubeDL.getInstance().init(application)
                 FFmpeg.getInstance().init(application)
-                runOnUiThread {
-                    button.isEnabled = true
-                    status.text = "Link paste karo aur Download dabao"
-                }
             } catch (e: Exception) {
                 runOnUiThread { status.text = "Setup error: ${e.message}" }
+                return@Thread
+            }
+            runOnUiThread { status.text = "yt-dlp update ho raha hai (10-30 second)..." }
+            try {
+                YoutubeDL.getInstance().updateYoutubeDL(application, YoutubeDL.UpdateChannel.NIGHTLY)
+            } catch (e: Exception) {
+                // update na ho paye to bundled version se kaam chalega
+            }
+            runOnUiThread {
+                button.isEnabled = true
+                status.text = "Link paste karo aur Download dabao"
             }
         }.start()
 
         button.setOnClickListener { startDownload() }
     }
 
+    // Text mein se pehla http link nikalta hai (Instagram/Facebook share text ke liye)
+    private fun extractUrl(text: String): String {
+        val m = Regex("https?://\\S+").find(text)
+        return (m?.value ?: text).trim()
+    }
+
+    private fun buildRequest(url: String, tmp: File, choice: Int, attempt: Int): YoutubeDLRequest {
+        val req = YoutubeDLRequest(url)
+        req.addOption("--no-playlist")
+        req.addOption("--retries", "3")
+        req.addOption("--socket-timeout", "30")
+        req.addOption("-o", tmp.absolutePath + "/%(title).80s.%(ext)s")
+
+        if (attempt >= 1) {
+            // Doosri/teesri koshish: alag YouTube clients (dusri sites par asar nahi padta)
+            req.addOption("--extractor-args", "youtube:player_client=tv,android_vr")
+        }
+
+        if (choice == 3) {
+            req.addOption("-x")
+            req.addOption("--audio-format", "mp3")
+            return req
+        }
+
+        val h = when (choice) {
+            1 -> "720"
+            2 -> "480"
+            else -> ""
+        }
+        val fmt = when {
+            attempt == 0 && h.isEmpty() -> "bv*+ba/b"
+            attempt == 0 -> "bv*[height<=$h]+ba/b[height<=$h]/b"
+            attempt == 1 -> "b/bv*+ba"
+            else -> "best"
+        }
+        req.addOption("-f", fmt)
+        req.addOption("--merge-output-format", "mp4")
+        return req
+    }
+
     private fun startDownload() {
-        val url = linkBox.text.toString().trim()
+        val url = extractUrl(linkBox.text.toString())
         if (!url.startsWith("http")) {
             status.text = "Sahi link daalo"
             return
         }
         val tmp = File(getExternalFilesDir(null), "tmp")
-        tmp.deleteRecursively()
-        tmp.mkdirs()
         val choice = quality.selectedItemPosition
 
         button.isEnabled = false
@@ -78,54 +123,46 @@ class MainActivity : Activity() {
         status.text = "Download shuru ho raha hai..."
 
         Thread {
-            try {
-                val req = YoutubeDLRequest(url)
-                req.addOption("--no-playlist")
-                req.addOption("-o", tmp.absolutePath + "/%(title).80s.%(ext)s")
-                when (choice) {
-                    0 -> {
-                        req.addOption("-f", "bv*+ba/b")
-                        req.addOption("--merge-output-format", "mp4")
+            var lastError = "Unknown error"
+            var done = false
+            for (attempt in 0..2) {
+                try {
+                    tmp.deleteRecursively()
+                    tmp.mkdirs()
+                    if (attempt > 0) {
+                        runOnUiThread { status.text = "Dusra tareeka try ho raha hai (${attempt + 1}/3)..." }
                     }
-                    1 -> {
-                        req.addOption("-f", "bv*[height<=720]+ba/b[height<=720]")
-                        req.addOption("--merge-output-format", "mp4")
+                    val req = buildRequest(url, tmp, choice, attempt)
+                    YoutubeDL.getInstance().execute(req) { progress, _, _ ->
+                        runOnUiThread {
+                            val p = progress.toInt().coerceIn(0, 100)
+                            bar.progress = p
+                            status.text = "Download: $p%"
+                        }
                     }
-                    2 -> {
-                        req.addOption("-f", "bv*[height<=480]+ba/b[height<=480]")
-                        req.addOption("--merge-output-format", "mp4")
+                    val files = tmp.listFiles()
+                        ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
+                        ?: emptyList()
+                    if (files.isEmpty()) throw Exception("Koi file download nahi hui")
+                    files.forEach {
+                        saveToDownloads(it)
+                        it.delete()
                     }
-                    else -> {
-                        req.addOption("-x")
-                        req.addOption("--audio-format", "mp3")
-                    }
+                    done = true
+                    break
+                } catch (e: Exception) {
+                    val msg = e.message ?: "Unknown error"
+                    lastError = msg.lines().lastOrNull { it.startsWith("ERROR") } ?: msg.take(300)
                 }
-
-                YoutubeDL.getInstance().execute(req) { progress, _, _ ->
-                    runOnUiThread {
-                        val p = progress.toInt().coerceIn(0, 100)
-                        bar.progress = p
-                        status.text = "Download: $p%"
-                    }
-                }
-
-                val files = tmp.listFiles()
-                    ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
-                    ?: emptyList()
-                files.forEach {
-                    saveToDownloads(it)
-                    it.delete()
-                }
-                runOnUiThread {
+            }
+            runOnUiThread {
+                if (done) {
                     bar.progress = 100
                     status.text = "Ho gaya! Downloads / Pallavi folder mein mil jayega."
-                    button.isEnabled = true
+                } else {
+                    status.text = "Error: $lastError"
                 }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    status.text = "Error: ${e.message}"
-                    button.isEnabled = true
-                }
+                button.isEnabled = true
             }
         }.start()
     }
