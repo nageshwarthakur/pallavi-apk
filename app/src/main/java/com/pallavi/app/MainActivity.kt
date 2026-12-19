@@ -1,11 +1,26 @@
 package com.pallavi.app
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.Shader
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.view.View
+import android.view.ViewGroup
+import android.view.animation.LinearInterpolator
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -17,6 +32,9 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
 import java.net.URLConnection
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 class MainActivity : Activity() {
 
@@ -28,9 +46,28 @@ class MainActivity : Activity() {
 
     private val options = arrayOf("Best quality", "720p", "480p", "Sirf audio (MP3)")
 
+    private fun dpi(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun glass(radiusDp: Int, fill: String, stroke: String): GradientDrawable =
+        GradientDrawable().apply {
+            cornerRadius = dpi(radiusDp).toFloat()
+            setColor(Color.parseColor(fill))
+            setStroke(dpi(1), Color.parseColor(stroke))
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+
+        // Liquid background (sabse peeche)
+        window.setBackgroundDrawable(ColorDrawable(Color.parseColor("#3A0CA3")))
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.parseColor("#7209B7")
+        val root = findViewById<ViewGroup>(android.R.id.content)
+        root.addView(
+            LiquidBackgroundView(this), 0,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
 
         linkBox = findViewById(R.id.linkBox)
         quality = findViewById(R.id.quality)
@@ -38,7 +75,26 @@ class MainActivity : Activity() {
         bar = findViewById(R.id.bar)
         status = findViewById(R.id.status)
 
-        quality.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, options)
+        // Glass style
+        linkBox.background = glass(16, "#33FFFFFF", "#66FFFFFF")
+        linkBox.setPadding(dpi(16), dpi(14), dpi(16), dpi(14))
+        linkBox.setTextColor(Color.WHITE)
+        linkBox.setHintTextColor(Color.parseColor("#CCFFFFFF"))
+        button.background = glass(16, "#44FFFFFF", "#88FFFFFF")
+        button.setTextColor(Color.WHITE)
+        quality.backgroundTintList = ColorStateList.valueOf(Color.WHITE)
+        bar.progressTintList = ColorStateList.valueOf(Color.WHITE)
+        bar.progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#55FFFFFF"))
+
+        quality.adapter = object : ArrayAdapter<String>(
+            this, android.R.layout.simple_spinner_dropdown_item, options
+        ) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getView(position, convertView, parent) as TextView
+                v.setTextColor(Color.WHITE)
+                return v
+            }
+        }
 
         if (intent?.action == Intent.ACTION_SEND) {
             intent.getStringExtra(Intent.EXTRA_TEXT)?.let { linkBox.setText(extractUrl(it)) }
@@ -83,7 +139,6 @@ class MainActivity : Activity() {
         req.addOption("-o", tmp.absolutePath + "/%(title).80s.%(ext)s")
 
         if (attempt >= 1) {
-            // Doosri/teesri koshish: alag YouTube clients (dusri sites par asar nahi padta)
             req.addOption("--extractor-args", "youtube:player_client=tv,android_vr")
         }
 
@@ -178,5 +233,101 @@ class MainActivity : Activity() {
         contentResolver.openOutputStream(uri)?.use { out ->
             file.inputStream().use { it.copyTo(out) }
         }
+    }
+}
+
+/** Behta hua "liquid" background: gradient + ghoomte rang ke blobs + lehrati waves */
+class LiquidBackgroundView(context: Context) : View(context) {
+
+    private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val blobPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val path = Path()
+    private var phase = 0f
+    private var blobR = 0f
+    private var blobShaders: List<RadialGradient> = emptyList()
+
+    private val animator = ValueAnimator.ofFloat(0f, (2.0 * PI).toFloat()).apply {
+        duration = 14000L
+        repeatCount = ValueAnimator.INFINITE
+        interpolator = LinearInterpolator()
+        addUpdateListener {
+            phase = it.animatedValue as Float
+            invalidate()
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        basePaint.shader = LinearGradient(
+            0f, 0f, w.toFloat(), h.toFloat(),
+            intArrayOf(Color.parseColor("#3A0CA3"), Color.parseColor("#7209B7"), Color.parseColor("#F72585")),
+            null, Shader.TileMode.CLAMP
+        )
+        blobR = maxOf(w, h) * 0.45f
+        blobShaders = listOf("#4CC9F0", "#F72585", "#B5179E").map {
+            val c = Color.parseColor(it)
+            RadialGradient(
+                0f, 0f, blobR,
+                intArrayOf(
+                    Color.argb(150, Color.red(c), Color.green(c), Color.blue(c)),
+                    Color.argb(0, Color.red(c), Color.green(c), Color.blue(c))
+                ),
+                null, Shader.TileMode.CLAMP
+            )
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        animator.start()
+    }
+
+    override fun onDetachedFromWindow() {
+        animator.cancel()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        canvas.drawRect(0f, 0f, w, h, basePaint)
+
+        // Ghoomte rang ke blobs
+        for (i in blobShaders.indices) {
+            val k = (i % 2) + 1
+            val x = w * (0.5f + 0.35f * sin(phase * k + i * 2.1f))
+            val y = h * (0.5f + 0.35f * cos(phase * (3 - k) + i * 1.3f))
+            blobPaint.shader = blobShaders[i]
+            canvas.save()
+            canvas.translate(x, y)
+            canvas.drawCircle(0f, 0f, blobR, blobPaint)
+            canvas.restore()
+        }
+
+        // Lehrati waves (liquid ki tarah)
+        drawWave(canvas, w, h, h * 0.62f, h * 0.025f, 1.5f, 1, 0f, Color.argb(60, 255, 255, 255))
+        drawWave(canvas, w, h, h * 0.72f, h * 0.030f, 1.2f, 2, 1.7f, Color.argb(55, 114, 9, 183))
+        drawWave(canvas, w, h, h * 0.82f, h * 0.035f, 1.0f, 1, 3.1f, Color.argb(70, 58, 12, 163))
+        drawWave(canvas, w, h, h * 0.90f, h * 0.020f, 2.0f, 3, 4.4f, Color.argb(50, 255, 255, 255))
+    }
+
+    private fun drawWave(
+        c: Canvas, w: Float, h: Float, baseY: Float, amp: Float,
+        cycles: Float, speed: Int, offset: Float, color: Int
+    ) {
+        path.reset()
+        path.moveTo(0f, h)
+        val step = 8f
+        var x = 0f
+        while (x <= w + step) {
+            val y = baseY + amp * sin((x / w) * cycles * 2f * PI.toFloat() + phase * speed + offset)
+            path.lineTo(x, y)
+            x += step
+        }
+        path.lineTo(w + step, h)
+        path.close()
+        wavePaint.color = color
+        c.drawPath(path, wavePaint)
     }
 }
