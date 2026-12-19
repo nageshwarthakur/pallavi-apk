@@ -10,14 +10,15 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="32dp"
         android:text="Pallavi"
-        android:textColor="#B5179E"
-        android:textSize="34sp"
+        android:textColor="#FFFFFF"
+        android:textSize="36sp"
         android:textStyle="bold" />
 
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="Video downloader - no ads"
+        android:textColor="#E6FFFFFF"
         android:textSize="14sp" />
 
     <EditText
@@ -26,7 +27,8 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="28dp"
         android:hint="Video ka link paste karein"
-        android:inputType="textUri" />
+        android:inputType="textUri"
+        android:textColor="#FFFFFF" />
 
     <Spinner
         android:id="@+id/quality"
@@ -39,7 +41,8 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="16dp"
-        android:text="Download" />
+        android:text="Download"
+        android:textColor="#FFFFFF" />
 
     <ProgressBar
         android:id="@+id/bar"
@@ -54,5 +57,6 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="12dp"
+        android:textColor="#FFFFFF"
         android:textSize="15sp" />
 </LinearLayout>
