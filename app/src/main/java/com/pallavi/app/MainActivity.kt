@@ -654,3 +654,4 @@ class LiquidBackgroundView(context: Context) : View(context) {
         c.drawPath(path, wavePaint)
     }
 }
+ 
