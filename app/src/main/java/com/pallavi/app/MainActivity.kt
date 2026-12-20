@@ -18,6 +18,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -25,15 +26,20 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.text.format.Formatter
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
+import android.view.animation.OvershootInterpolator
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.Spinner
@@ -202,6 +208,80 @@ class MainActivity : Activity() {
         }
 
         selectTab(0)
+
+        // Download tab ke neeche chhota credit
+        val credit = TextView(this).apply {
+            text = "Pallavi created by Mr_Np"
+            textSize = 12f
+            setTextColor(Color.parseColor("#B3FFFFFF"))
+            setPadding(0, dpi(24), 0, 0)
+        }
+        (panels[0] as LinearLayout).addView(credit)
+
+        // Khulte hi animated splash: "Pallavi created by Mr_Np"
+        val splash = FrameLayout(this)
+        splash.addView(
+            LiquidBackgroundView(this),
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
+        val splashTitle = TextView(this).apply {
+            text = "Pallavi"
+            textSize = 48f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            alpha = 0f
+            scaleX = 0.4f
+            scaleY = 0.4f
+        }
+        val splashCredit = TextView(this).apply {
+            text = ""
+            textSize = 18f
+            setTextColor(Color.parseColor("#E6FFFFFF"))
+            gravity = Gravity.CENTER
+            setPadding(0, dpi(12), 0, 0)
+            alpha = 0f
+            translationY = dpi(24).toFloat()
+        }
+        box.addView(splashTitle)
+        box.addView(splashCredit)
+        splash.addView(
+            box,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+            )
+        )
+        root.addView(
+            splash,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        // 1) "Pallavi" zoom + fade in (overshoot)
+        splashTitle.animate().alpha(1f).scaleX(1f).scaleY(1f)
+            .setDuration(900L).setInterpolator(OvershootInterpolator(1.6f)).start()
+
+        // 2) "created by Mr_Np" neeche se upar slide + typewriter
+        val creditText = "created by Mr_Np"
+        splashCredit.animate().alpha(1f).translationY(0f)
+            .setStartDelay(700L).setDuration(500L).setInterpolator(DecelerateInterpolator()).start()
+        ValueAnimator.ofInt(0, creditText.length).apply {
+            startDelay = 800L
+            duration = 900L
+            addUpdateListener { splashCredit.text = creditText.substring(0, it.animatedValue as Int) }
+            start()
+        }
+
+        // 3) Halka pulse, phir poora splash fade-out
+        splashTitle.postDelayed({
+            splashTitle.animate().scaleX(1.08f).scaleY(1.08f).setDuration(500L).start()
+        }, 1900L)
+        splash.animate().alpha(0f).setStartDelay(2800L).setDuration(700L)
+            .withEndAction { root.removeView(splash) }
+            .start()
 
         button.isEnabled = false
         status.text = "Taiyaar ho raha hai..."
