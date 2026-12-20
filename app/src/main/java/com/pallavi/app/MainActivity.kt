@@ -1,10 +1,15 @@
 package com.pallavi.app
 
+import android.Manifest
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
@@ -15,26 +20,36 @@ import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.text.format.Formatter
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.animation.LinearInterpolator
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
 import java.net.URLConnection
+import java.net.URLEncoder
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+
+data class DlFile(val id: Long, val name: String, val size: Long, val mime: String)
 
 class MainActivity : Activity() {
 
@@ -44,7 +59,23 @@ class MainActivity : Activity() {
     private lateinit var bar: ProgressBar
     private lateinit var status: TextView
 
-    private val options = arrayOf("Best quality", "720p", "480p", "Sirf audio (MP3)")
+    private lateinit var panels: List<View>
+    private lateinit var tabs: List<TextView>
+    private lateinit var web: WebView
+    private lateinit var searchBox: EditText
+    private lateinit var fileList: ListView
+    private lateinit var emptyText: TextView
+    private lateinit var fileAdapter: ArrayAdapter<DlFile>
+
+    private val files = ArrayList<DlFile>()
+    private var currentTab = 0
+    private var askedPermission = false
+
+    private val labels = arrayOf(
+        "Best available (8K tak)", "8K (4320p)", "4K (2160p)", "2K (1440p)",
+        "1080p", "720p", "480p", "360p", "Sirf audio (MP3)"
+    )
+    private val heights = intArrayOf(0, 4320, 2160, 1440, 1080, 720, 480, 360, 0)
 
     private fun dpi(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -55,6 +86,7 @@ class MainActivity : Activity() {
             setStroke(dpi(1), Color.parseColor(stroke))
         }
 
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -74,20 +106,41 @@ class MainActivity : Activity() {
         button = findViewById(R.id.button)
         bar = findViewById(R.id.bar)
         status = findViewById(R.id.status)
+        searchBox = findViewById(R.id.searchBox)
+        web = findViewById(R.id.web)
+        fileList = findViewById(R.id.fileList)
+        emptyText = findViewById(R.id.emptyText)
+        val goBtn = findViewById<Button>(R.id.goBtn)
+        val grabBtn = findViewById<Button>(R.id.grabBtn)
+
+        panels = listOf<View>(
+            findViewById<View>(R.id.panelDownload),
+            findViewById<View>(R.id.panelBrowse),
+            findViewById<View>(R.id.panelFiles)
+        )
+        tabs = listOf(
+            findViewById<TextView>(R.id.tabDownload),
+            findViewById<TextView>(R.id.tabBrowse),
+            findViewById<TextView>(R.id.tabFiles)
+        )
 
         // Glass style
-        linkBox.background = glass(16, "#33FFFFFF", "#66FFFFFF")
-        linkBox.setPadding(dpi(16), dpi(14), dpi(16), dpi(14))
-        linkBox.setTextColor(Color.WHITE)
-        linkBox.setHintTextColor(Color.parseColor("#CCFFFFFF"))
-        button.background = glass(16, "#44FFFFFF", "#88FFFFFF")
-        button.setTextColor(Color.WHITE)
+        for (box in listOf(linkBox, searchBox)) {
+            box.background = glass(16, "#33FFFFFF", "#66FFFFFF")
+            box.setPadding(dpi(16), dpi(12), dpi(16), dpi(12))
+            box.setTextColor(Color.WHITE)
+            box.setHintTextColor(Color.parseColor("#CCFFFFFF"))
+        }
+        for (b in listOf(button, goBtn, grabBtn)) {
+            b.background = glass(16, "#44FFFFFF", "#88FFFFFF")
+            b.setTextColor(Color.WHITE)
+        }
         quality.backgroundTintList = ColorStateList.valueOf(Color.WHITE)
         bar.progressTintList = ColorStateList.valueOf(Color.WHITE)
         bar.progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#55FFFFFF"))
 
         quality.adapter = object : ArrayAdapter<String>(
-            this, android.R.layout.simple_spinner_dropdown_item, options
+            this, android.R.layout.simple_spinner_dropdown_item, labels
         ) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val v = super.getView(position, convertView, parent) as TextView
@@ -96,9 +149,59 @@ class MainActivity : Activity() {
             }
         }
 
+        // Tabs
+        for (i in tabs.indices) {
+            tabs[i].setOnClickListener { selectTab(i) }
+        }
+
+        // Browse tab (YouTube jaisa)
+        web.settings.javaScriptEnabled = true
+        web.settings.domStorageEnabled = true
+        web.webViewClient = WebViewClient()
+        web.loadUrl("https://m.youtube.com")
+        goBtn.setOnClickListener { goSearch() }
+        searchBox.setOnEditorActionListener { _, _, _ ->
+            goSearch()
+            true
+        }
+        grabBtn.setOnClickListener {
+            val u = web.url ?: ""
+            if (u.startsWith("http")) {
+                linkBox.setText(u)
+                selectTab(0)
+                status.text = "Link mil gaya. Quality chuno aur Download dabao"
+            } else {
+                Toast.makeText(this, "Pehle koi video kholo", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        // Files tab
+        fileAdapter = object : ArrayAdapter<DlFile>(this, android.R.layout.simple_list_item_2, files) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = convertView ?: layoutInflater.inflate(android.R.layout.simple_list_item_2, parent, false)
+                val f = getItem(position)!!
+                val t1 = v.findViewById<TextView>(android.R.id.text1)
+                val t2 = v.findViewById<TextView>(android.R.id.text2)
+                t1.text = f.name
+                t1.maxLines = 2
+                t1.setTextColor(Color.WHITE)
+                t2.text = Formatter.formatShortFileSize(context, f.size)
+                t2.setTextColor(Color.parseColor("#CCFFFFFF"))
+                return v
+            }
+        }
+        fileList.adapter = fileAdapter
+        fileList.setOnItemClickListener { _, _, pos, _ -> openFile(files[pos]) }
+        fileList.setOnItemLongClickListener { _, _, pos, _ ->
+            confirmDelete(files[pos])
+            true
+        }
+
         if (intent?.action == Intent.ACTION_SEND) {
             intent.getStringExtra(Intent.EXTRA_TEXT)?.let { linkBox.setText(extractUrl(it)) }
         }
+
+        selectTab(0)
 
         button.isEnabled = false
         status.text = "Taiyaar ho raha hai..."
@@ -125,7 +228,144 @@ class MainActivity : Activity() {
         button.setOnClickListener { startDownload() }
     }
 
-    // Text mein se pehla http link nikalta hai (Instagram/Facebook share text ke liye)
+    private fun selectTab(i: Int) {
+        currentTab = i
+        for (k in panels.indices) {
+            panels[k].visibility = if (k == i) View.VISIBLE else View.GONE
+        }
+        for (k in tabs.indices) {
+            if (k == i) {
+                tabs[k].background = glass(20, "#55FFFFFF", "#99FFFFFF")
+            } else {
+                tabs[k].setBackgroundColor(Color.TRANSPARENT)
+            }
+        }
+        if (i == 2) {
+            refreshFiles()
+            if (!hasMediaPermission() && !askedPermission) {
+                askedPermission = true
+                requestMediaPermission()
+            }
+        }
+    }
+
+    private fun goSearch() {
+        val q = searchBox.text.toString().trim()
+        if (q.isEmpty()) return
+        val target = when {
+            q.startsWith("http") -> q
+            q.contains(".") && !q.contains(" ") -> "https://$q"
+            else -> "https://m.youtube.com/results?search_query=" + URLEncoder.encode(q, "UTF-8")
+        }
+        web.loadUrl(target)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (currentTab == 1 && web.canGoBack()) {
+            web.goBack()
+        } else if (currentTab != 0) {
+            selectTab(0)
+        } else {
+            super.onBackPressed()
+        }
+    }
+
+    // ---------- Files ----------
+
+    private fun hasMediaPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= 33) {
+            checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED &&
+                checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+        } else {
+            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun requestMediaPermission() {
+        val perms = if (Build.VERSION.SDK_INT >= 33) {
+            arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_AUDIO)
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        requestPermissions(perms, 1)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        refreshFiles()
+    }
+
+    private fun refreshFiles() {
+        files.clear()
+        try {
+            val proj = arrayOf(
+                MediaStore.Downloads._ID,
+                MediaStore.Downloads.DISPLAY_NAME,
+                MediaStore.Downloads.SIZE,
+                MediaStore.Downloads.MIME_TYPE
+            )
+            contentResolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj,
+                MediaStore.Downloads.RELATIVE_PATH + " LIKE ?", arrayOf("Download/Pallavi%"),
+                MediaStore.Downloads.DATE_ADDED + " DESC"
+            )?.use { c ->
+                val iId = c.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+                val iName = c.getColumnIndexOrThrow(MediaStore.Downloads.DISPLAY_NAME)
+                val iSize = c.getColumnIndexOrThrow(MediaStore.Downloads.SIZE)
+                val iMime = c.getColumnIndexOrThrow(MediaStore.Downloads.MIME_TYPE)
+                while (c.moveToNext()) {
+                    files.add(
+                        DlFile(
+                            c.getLong(iId),
+                            c.getString(iName) ?: "file",
+                            c.getLong(iSize),
+                            c.getString(iMime) ?: "*/*"
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            // list khali rahegi
+        }
+        fileAdapter.notifyDataSetChanged()
+        emptyText.visibility = if (files.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun openFile(f: DlFile) {
+        val uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, f.id)
+        val i = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, f.mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(i)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Is file ko kholne wala player nahi mila", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun confirmDelete(f: DlFile) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete karein?")
+            .setMessage(f.name)
+            .setPositiveButton("Delete") { _, _ ->
+                try {
+                    val uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, f.id)
+                    contentResolver.delete(uri, null, null)
+                    refreshFiles()
+                } catch (e: Exception) {
+                    Toast.makeText(this, "Ye file yahan se delete nahi ho paayi", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ---------- Download ----------
+
+    // Text mein se pehla http link nikalta hai (share text ke liye)
     private fun extractUrl(text: String): String {
         val m = Regex("https?://\\S+").find(text)
         return (m?.value ?: text).trim()
@@ -142,25 +382,22 @@ class MainActivity : Activity() {
             req.addOption("--extractor-args", "youtube:player_client=tv,android_vr")
         }
 
-        if (choice == 3) {
+        if (choice == labels.size - 1) {
             req.addOption("-x")
             req.addOption("--audio-format", "mp3")
             return req
         }
 
-        val h = when (choice) {
-            1 -> "720"
-            2 -> "480"
-            else -> ""
-        }
-        val fmt = when {
-            attempt == 0 && h.isEmpty() -> "bv*+ba/b"
-            attempt == 0 -> "bv*[height<=$h]+ba/b[height<=$h]/b"
-            attempt == 1 -> "b/bv*+ba"
+        val h = heights[choice]
+        val cap = if (h > 0) "[height<=$h]" else ""
+        val fmt = when (attempt) {
+            0 -> "bv*$cap+ba/b$cap/b"
+            1 -> "b$cap/b"
             else -> "best"
         }
         req.addOption("-f", fmt)
-        req.addOption("--merge-output-format", "mp4")
+        // mp4 ho sake to mp4, warna mkv (8K/4K ke liye zaroori)
+        req.addOption("--merge-output-format", "mp4/mkv")
         return req
     }
 
@@ -176,6 +413,7 @@ class MainActivity : Activity() {
         button.isEnabled = false
         bar.progress = 0
         status.text = "Download shuru ho raha hai..."
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         Thread {
             var lastError = "Unknown error"
@@ -195,11 +433,12 @@ class MainActivity : Activity() {
                             status.text = "Download: $p%"
                         }
                     }
-                    val files = tmp.listFiles()
+                    val found = tmp.listFiles()
                         ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
                         ?: emptyList()
-                    if (files.isEmpty()) throw Exception("Koi file download nahi hui")
-                    files.forEach {
+                    if (found.isEmpty()) throw Exception("Koi file download nahi hui")
+                    runOnUiThread { status.text = "File save ho rahi hai..." }
+                    found.forEach {
                         saveToDownloads(it)
                         it.delete()
                     }
@@ -211,9 +450,11 @@ class MainActivity : Activity() {
                 }
             }
             runOnUiThread {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 if (done) {
                     bar.progress = 100
-                    status.text = "Ho gaya! Downloads / Pallavi folder mein mil jayega."
+                    status.text = "Ho gaya! Files tab mein dekho (Downloads / Pallavi)."
+                    refreshFiles()
                 } else {
                     status.text = "Error: $lastError"
                 }
@@ -223,7 +464,11 @@ class MainActivity : Activity() {
     }
 
     private fun saveToDownloads(file: File) {
-        val mime = URLConnection.guessContentTypeFromName(file.name) ?: "application/octet-stream"
+        val mime = URLConnection.guessContentTypeFromName(file.name) ?: when {
+            file.name.endsWith(".mkv") -> "video/x-matroska"
+            file.name.endsWith(".mp3") -> "audio/mpeg"
+            else -> "application/octet-stream"
+        }
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, file.name)
             put(MediaStore.Downloads.MIME_TYPE, mime)
@@ -293,7 +538,6 @@ class LiquidBackgroundView(context: Context) : View(context) {
         val h = height.toFloat()
         canvas.drawRect(0f, 0f, w, h, basePaint)
 
-        // Ghoomte rang ke blobs
         for (i in blobShaders.indices) {
             val k = (i % 2) + 1
             val x = w * (0.5f + 0.35f * sin(phase * k + i * 2.1f))
@@ -305,7 +549,6 @@ class LiquidBackgroundView(context: Context) : View(context) {
             canvas.restore()
         }
 
-        // Lehrati waves (liquid ki tarah)
         drawWave(canvas, w, h, h * 0.62f, h * 0.025f, 1.5f, 1, 0f, Color.argb(60, 255, 255, 255))
         drawWave(canvas, w, h, h * 0.72f, h * 0.030f, 1.2f, 2, 1.7f, Color.argb(55, 114, 9, 183))
         drawWave(canvas, w, h, h * 0.82f, h * 0.035f, 1.0f, 1, 3.1f, Color.argb(70, 58, 12, 163))
