@@ -11,6 +11,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -19,15 +20,14 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.ColorStateList
-import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -36,27 +36,27 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
 import android.os.IBinder
-import android.os.PowerManager
+import android.os.Looper
 import android.provider.MediaStore
 import android.text.TextUtils
 import android.text.format.Formatter
-import android.util.AttributeSet
+import android.util.Size
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -69,15 +69,25 @@ import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaController
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionToken
+import androidx.media3.ui.PlayerView
+import com.google.common.util.concurrent.ListenableFuture
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
 import java.net.URL
-import java.net.URLConnection
 import java.net.URLEncoder
 import java.util.Random
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -88,59 +98,90 @@ data class SearchItem(val id: String, val title: String, val channel: String, va
     val url: String get() = "https://www.youtube.com/watch?v=$id"
 }
 
-/** WebView that keeps playing when the app goes to the background (if keepAlive is on). */
-class PallaviWebView @JvmOverloads constructor(context: Context, attrs: AttributeSet? = null) :
-    WebView(context, attrs) {
-    var keepAlive = false
-    override fun onWindowVisibilityChanged(visibility: Int) {
-        super.onWindowVisibilityChanged(if (keepAlive) View.VISIBLE else visibility)
+/** Notification helpers (download progress / completion). */
+object Notifs {
+    const val CH_PROGRESS = "pallavi_download"
+    const val CH_DONE = "pallavi_done"
+    const val ID_PROGRESS = 2
+    const val ID_DONE = 3
+
+    fun ensureChannels(ctx: Context) {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(CH_PROGRESS, "Downloads", NotificationManager.IMPORTANCE_LOW)
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CH_DONE, "Download complete", NotificationManager.IMPORTANCE_DEFAULT)
+        )
     }
+
+    private fun openIntent(ctx: Context): PendingIntent =
+        PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+
+    fun progress(ctx: Context, text: String, percent: Int): Notification {
+        val b = Notification.Builder(ctx, CH_PROGRESS)
+            .setContentTitle("Pallavi")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentIntent(openIntent(ctx))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+        if (percent in 0..100) b.setProgress(100, percent, false) else b.setProgress(0, 0, true)
+        return b.build()
+    }
+
+    fun done(ctx: Context, text: String, ok: Boolean): Notification =
+        Notification.Builder(ctx, CH_DONE)
+            .setContentTitle("Pallavi")
+            .setContentText(text)
+            .setSmallIcon(if (ok) android.R.drawable.stat_sys_download_done else android.R.drawable.stat_notify_error)
+            .setContentIntent(openIntent(ctx))
+            .setAutoCancel(true)
+            .build()
 }
 
-/** Foreground service that keeps the app alive for background play. */
-class PlaybackService : Service() {
-    private var wakeLock: PowerManager.WakeLock? = null
-
+/** Keeps downloads alive in the background and shows the progress notification. */
+class DownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val channelId = "pallavi_playback"
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(
-            NotificationChannel(channelId, "Background play", NotificationManager.IMPORTANCE_LOW)
-        )
-        val open = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
-        )
-        val notification = Notification.Builder(this, channelId)
-            .setContentTitle("Pallavi")
-            .setContentText("Background play is on")
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentIntent(open)
-            .setOngoing(true)
-            .build()
+        Notifs.ensureChannels(this)
+        val n = Notifs.progress(this, "Starting download...", -1)
         if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            startForeground(Notifs.ID_PROGRESS, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
-            startForeground(1, notification)
-        }
-        if (wakeLock == null) {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pallavi:playback")
-            wl.acquire(4 * 60 * 60 * 1000L)
-            wakeLock = wl
+            startForeground(Notifs.ID_PROGRESS, n)
         }
         return START_NOT_STICKY
     }
+}
+
+/** Music/video player service: plays in the background and shows the media notification with controls. */
+class MusicService : MediaSessionService() {
+    private var session: MediaSession? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val player = ExoPlayer.Builder(this)
+            .setAudioAttributes(AudioAttributes.DEFAULT, true)
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+        session = MediaSession.Builder(this, player).build()
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        stopSelf()
-        super.onTaskRemoved(rootIntent)
+        val p = session?.player
+        if (p == null || !p.playWhenReady || p.mediaItemCount == 0) stopSelf()
     }
 
     override fun onDestroy() {
-        wakeLock?.let { if (it.isHeld) it.release() }
-        wakeLock = null
+        session?.let {
+            it.player.release()
+            it.release()
+        }
+        session = null
         super.onDestroy()
     }
 }
@@ -150,77 +191,92 @@ class MainActivity : Activity() {
     private val creditName = "Nageshwar_\uAA04"
     private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
     private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val sites = listOf(
-        "YouTube" to "https://m.youtube.com",
-        "Google" to "https://www.google.com",
-        "Instagram" to "https://www.instagram.com",
-        "Facebook" to "https://m.facebook.com",
-        "X" to "https://x.com",
-        "TikTok" to "https://www.tiktok.com",
-        "Vimeo" to "https://vimeo.com",
-        "Reddit" to "https://www.reddit.com",
-        "Dailymotion" to "https://www.dailymotion.com",
-        "Twitch" to "https://m.twitch.tv",
-        "Wikipedia" to "https://www.wikipedia.org"
+        Triple("YouTube", "https://m.youtube.com", "youtube.com"),
+        Triple("Google", "https://www.google.com", "google.com"),
+        Triple("Instagram", "https://www.instagram.com", "instagram.com"),
+        Triple("Facebook", "https://m.facebook.com", "facebook.com"),
+        Triple("X", "https://x.com", "x.com"),
+        Triple("TikTok", "https://www.tiktok.com", "tiktok.com"),
+        Triple("Vimeo", "https://vimeo.com", "vimeo.com"),
+        Triple("Reddit", "https://www.reddit.com", "reddit.com"),
+        Triple("Dailymotion", "https://www.dailymotion.com", "dailymotion.com"),
+        Triple("Twitch", "https://m.twitch.tv", "twitch.tv"),
+        Triple("Wikipedia", "https://www.wikipedia.org", "wikipedia.org"),
+        Triple("SoundCloud", "https://m.soundcloud.com", "soundcloud.com")
     )
     private val labels = arrayOf(
-        "Best available (up to 8K)", "8K (4320p)", "4K (2160p)", "1440p",
-        "1080p", "720p", "480p", "360p", "Audio only (MP3)"
+        "Video quality: Best (up to 8K)", "8K (4320p)", "4K (2160p)", "1440p", "1080p", "720p", "480p", "360p"
     )
-    private val heights = intArrayOf(0, 4320, 2160, 1440, 1080, 720, 480, 360, 0)
+    private val heights = intArrayOf(0, 4320, 2160, 1440, 1080, 720, 480, 360)
     private val desktopUa =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
     private lateinit var prefs: SharedPreferences
-    private lateinit var galaxy: GalaxyBackgroundView
-    private lateinit var linkBox: EditText
-    private lateinit var quality: Spinner
-    private lateinit var button: Button
-    private lateinit var bar: ProgressBar
-    private lateinit var status: TextView
+    private lateinit var galaxy: SpaceBackgroundView
+    private lateinit var themeViews: List<TextView>
+    private var themeMode = 0
     private lateinit var panels: List<View>
     private lateinit var tabs: List<TextView>
+    private lateinit var subTabs: List<TextView>
     private lateinit var bottomBar: View
-    private lateinit var web: PallaviWebView
+
+    private lateinit var omniBox: EditText
+    private lateinit var omniBtn: Button
+    private lateinit var quality: Spinner
+    private lateinit var bar: ProgressBar
+    private lateinit var status: TextView
+    private lateinit var hint: TextView
+    private lateinit var resultList: ListView
+    private lateinit var resultAdapter: ArrayAdapter<SearchItem>
+
+    private lateinit var web: WebView
+    private lateinit var siteHome: View
+    private lateinit var siteGrid: LinearLayout
     private lateinit var searchBox: EditText
     private lateinit var goBtn: Button
+    private lateinit var btnSites: Button
     private lateinit var btnBack: Button
     private lateinit var btnFwd: Button
     private lateinit var btnReload: Button
     private lateinit var btnDesktop: Button
-    private lateinit var qualityBrowse: Spinner
-    private lateinit var qualitySearch: Spinner
-    private lateinit var spinners: List<Spinner>
-    private lateinit var queryBox: EditText
-    private lateinit var queryBtn: Button
-    private lateinit var barSearch: ProgressBar
-    private lateinit var resultList: ListView
-    private lateinit var searchHint: TextView
-    private lateinit var searchStatus: TextView
-    private lateinit var resultAdapter: ArrayAdapter<SearchItem>
     private lateinit var downloadNowBtn: Button
     private lateinit var browseStatus: TextView
-    private lateinit var darkSwitch: Switch
-    private lateinit var bgSwitch: Switch
-    private lateinit var fileList: ListView
-    private lateinit var emptyText: TextView
-    private lateinit var fileAdapter: ArrayAdapter<DlFile>
 
-    private val chips = ArrayList<TextView>()
-    private val files = ArrayList<DlFile>()
+    private lateinit var libList: ListView
+    private lateinit var libEmpty: TextView
+    private lateinit var libAdapter: ArrayAdapter<DlFile>
+    private lateinit var nowPlayingBtn: Button
+    private lateinit var darkSwitch: Switch
+
     private val results = ArrayList<SearchItem>()
-    private val thumbCache = ConcurrentHashMap<String, Bitmap>()
-    private var searching = false
-    private var dark = false
+    private val musicFiles = ArrayList<DlFile>()
+    private val videoFiles = ArrayList<DlFile>()
+    private val otherFiles = ArrayList<DlFile>()
+    private val shown = ArrayList<DlFile>()
+    private val imageCache = ConcurrentHashMap<String, Bitmap>()
+
+    private var dark = true
     private var desktopMode = false
     private var defaultUa = ""
     private var currentTab = 0
-    private var askedPermission = false
+    private var libMode = 0
+    private var askedMedia = false
+    private var askedNotif = false
     private var ready = false
     private var busy = false
+    private var searching = false
+    private var webOpen = false
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
+
+    private var controller: MediaController? = null
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    private var playerBox: FrameLayout? = null
+    private var playerView: PlayerView? = null
+    private var currentIsVideo = false
 
     private fun dpi(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -237,194 +293,114 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
 
         prefs = getSharedPreferences("pallavi", MODE_PRIVATE)
-        val systemDark =
-            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         dark = prefs.getBoolean("dark", true)
+        themeMode = prefs.getInt("space", 0)
 
         window.statusBarColor = Color.TRANSPARENT
-        galaxy = GalaxyBackgroundView(this)
+        galaxy = SpaceBackgroundView(this)
         val root = findViewById<ViewGroup>(android.R.id.content)
         root.addView(galaxy, 0, ViewGroup.LayoutParams(MATCH, MATCH))
 
-        linkBox = findViewById(R.id.linkBox)
+        bottomBar = findViewById(R.id.bottomBar)
+        omniBox = findViewById(R.id.omniBox)
+        omniBtn = findViewById(R.id.omniBtn)
         quality = findViewById(R.id.quality)
-        button = findViewById(R.id.button)
         bar = findViewById(R.id.bar)
         status = findViewById(R.id.status)
-        bottomBar = findViewById(R.id.bottomBar)
+        hint = findViewById(R.id.hint)
+        resultList = findViewById(R.id.resultList)
         web = findViewById(R.id.web)
+        siteHome = findViewById(R.id.siteHome)
+        siteGrid = findViewById(R.id.siteGrid)
         searchBox = findViewById(R.id.searchBox)
         goBtn = findViewById(R.id.goBtn)
+        btnSites = findViewById(R.id.btnSites)
         btnBack = findViewById(R.id.btnBack)
         btnFwd = findViewById(R.id.btnFwd)
         btnReload = findViewById(R.id.btnReload)
         btnDesktop = findViewById(R.id.btnDesktop)
-        qualityBrowse = findViewById(R.id.qualityBrowse)
-        qualitySearch = findViewById(R.id.qualitySearch)
-        queryBox = findViewById(R.id.queryBox)
-        queryBtn = findViewById(R.id.queryBtn)
-        barSearch = findViewById(R.id.barSearch)
-        resultList = findViewById(R.id.resultList)
-        searchHint = findViewById(R.id.searchHint)
-        searchStatus = findViewById(R.id.searchStatus)
         downloadNowBtn = findViewById(R.id.downloadNowBtn)
         browseStatus = findViewById(R.id.browseStatus)
+        libList = findViewById(R.id.libList)
+        libEmpty = findViewById(R.id.libEmpty)
+        nowPlayingBtn = findViewById(R.id.nowPlayingBtn)
         darkSwitch = findViewById(R.id.darkSwitch)
-        bgSwitch = findViewById(R.id.bgSwitch)
-        fileList = findViewById(R.id.fileList)
-        emptyText = findViewById(R.id.emptyText)
+        themeViews = listOf(
+            findViewById<TextView>(R.id.themeGalaxy),
+            findViewById<TextView>(R.id.themeSolar)
+        )
 
         panels = listOf<View>(
-            findViewById<View>(R.id.panelSearch),
-            findViewById<View>(R.id.panelDownload),
+            findViewById<View>(R.id.panelHome),
             findViewById<View>(R.id.panelBrowse),
-            findViewById<View>(R.id.panelFiles),
+            findViewById<View>(R.id.panelLibrary),
             findViewById<View>(R.id.panelSettings)
         )
         tabs = listOf(
-            findViewById<TextView>(R.id.tabSearch),
-            findViewById<TextView>(R.id.tabDownload),
+            findViewById<TextView>(R.id.tabHome),
             findViewById<TextView>(R.id.tabBrowse),
-            findViewById<TextView>(R.id.tabFiles),
+            findViewById<TextView>(R.id.tabLibrary),
             findViewById<TextView>(R.id.tabSettings)
         )
-        findViewById<TextView>(R.id.creditFooter).text = "Pallavi Created by $creditName"
+        subTabs = listOf(
+            findViewById<TextView>(R.id.subMusic),
+            findViewById<TextView>(R.id.subVideo),
+            findViewById<TextView>(R.id.subOther)
+        )
+        findViewById<TextView>(R.id.creditHome).text = "Pallavi Created by $creditName"
         findViewById<TextView>(R.id.aboutText).text = "Pallavi Created by $creditName\nVersion 1.0"
 
-        // Quality spinners (kept in sync)
-        spinners = listOf(quality, qualityBrowse, qualitySearch)
-        for (sp in spinners) {
-            sp.adapter = qualityAdapter()
-            sp.backgroundTintList = ColorStateList.valueOf(Color.WHITE)
-            sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    for (o in spinners) {
-                        if (o.selectedItemPosition != position) o.setSelection(position)
-                    }
-                }
+        quality.adapter = qualityAdapter()
+        quality.backgroundTintList = ColorStateList.valueOf(Color.WHITE)
 
-                override fun onNothingSelected(parent: AdapterView<*>?) {}
-            }
-        }
-
-        // Tabs
         for (i in tabs.indices) {
             tabs[i].setOnClickListener { selectTab(i) }
         }
-
-        // Quick site chips
-        val siteRow = findViewById<LinearLayout>(R.id.siteRow)
-        for ((siteName, siteUrl) in sites) {
-            val chip = TextView(this)
-            chip.text = siteName
-            chip.textSize = 13f
-            chip.setTextColor(Color.WHITE)
-            chip.setOnClickListener { web.loadUrl(siteUrl) }
-            val lp = LinearLayout.LayoutParams(WRAP, WRAP)
-            lp.setMargins(0, 0, dpi(6), 0)
-            siteRow.addView(chip, lp)
-            chips.add(chip)
+        for (i in subTabs.indices) {
+            subTabs[i].setOnClickListener {
+                libMode = i
+                showLib()
+            }
         }
 
         setupBrowser()
+        buildSiteGrid()
+        setupResults()
+        setupLibrary()
 
-        // Files
-        fileAdapter = object : ArrayAdapter<DlFile>(this@MainActivity, android.R.layout.simple_list_item_2, files) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val v = convertView ?: layoutInflater.inflate(android.R.layout.simple_list_item_2, parent, false)
-                val f = getItem(position)!!
-                val t1 = v.findViewById<TextView>(android.R.id.text1)
-                val t2 = v.findViewById<TextView>(android.R.id.text2)
-                t1.text = f.name
-                t1.maxLines = 2
-                t1.setTextColor(Color.WHITE)
-                t2.text = Formatter.formatShortFileSize(context, f.size)
-                t2.setTextColor(Color.parseColor("#CCFFFFFF"))
-                return v
-            }
-        }
-        fileList.adapter = fileAdapter
-        fileList.setOnItemClickListener { _, _, pos, _ -> openFile(files[pos]) }
-        fileList.setOnItemLongClickListener { _, _, pos, _ ->
-            confirmDelete(files[pos])
-            true
-        }
-
-        // Search tab
-        resultAdapter = object : ArrayAdapter<SearchItem>(this@MainActivity, 0, results) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val item = getItem(position)!!
-                val ctx = this@MainActivity
-                val row = LinearLayout(ctx)
-                row.orientation = LinearLayout.HORIZONTAL
-                row.gravity = Gravity.CENTER_VERTICAL
-                row.setPadding(dpi(8), dpi(8), dpi(8), dpi(8))
-                val img = ImageView(ctx)
-                img.scaleType = ImageView.ScaleType.CENTER_CROP
-                img.setBackgroundColor(Color.parseColor("#33FFFFFF"))
-                row.addView(img, LinearLayout.LayoutParams(dpi(128), dpi(72)))
-                loadThumb(item.id, img)
-                val col = LinearLayout(ctx)
-                col.orientation = LinearLayout.VERTICAL
-                col.setPadding(dpi(10), 0, dpi(6), 0)
-                val t = TextView(ctx)
-                t.text = item.title
-                t.textSize = 14f
-                t.setTextColor(Color.WHITE)
-                t.maxLines = 2
-                t.ellipsize = TextUtils.TruncateAt.END
-                val m = TextView(ctx)
-                m.text = listOf(item.channel, item.duration).filter { it.isNotEmpty() }.joinToString("  |  ")
-                m.textSize = 12f
-                m.setTextColor(Color.parseColor("#CCFFFFFF"))
-                m.maxLines = 1
-                col.addView(t)
-                col.addView(m)
-                row.addView(col, LinearLayout.LayoutParams(0, WRAP, 1f))
-                val b = Button(ctx)
-                b.text = "Download"
-                b.textSize = 11f
-                b.setTextColor(Color.WHITE)
-                b.background = glass(12, "#44FFFFFF", "#88FFFFFF")
-                b.setPadding(dpi(10), dpi(8), dpi(10), dpi(8))
-                b.isFocusable = false
-                b.setOnClickListener { startDownload(item.url) }
-                row.addView(b, LinearLayout.LayoutParams(WRAP, WRAP))
-                row.setOnClickListener { watch(item) }
-                return row
-            }
-        }
-        resultList.adapter = resultAdapter
-        queryBtn.setOnClickListener { doSearch() }
-        queryBox.setOnEditorActionListener { _, _, _ ->
-            doSearch()
-            true
-        }
-
-        // Settings
         darkSwitch.isChecked = dark
         darkSwitch.setOnCheckedChangeListener { _, checked ->
             dark = checked
             prefs.edit().putBoolean("dark", checked).apply()
             applyTheme()
         }
-        val bgOn = prefs.getBoolean("bg", false)
-        bgSwitch.isChecked = bgOn
-        web.keepAlive = bgOn
-        if (bgOn) startBackground()
-        bgSwitch.setOnCheckedChangeListener { _, checked ->
-            prefs.edit().putBoolean("bg", checked).apply()
-            web.keepAlive = checked
-            if (checked) startBackground() else stopService(Intent(this, PlaybackService::class.java))
-        }
 
-        button.setOnClickListener { startDownload() }
-        downloadNowBtn.setOnClickListener {
-            val u = web.url ?: ""
-            if (u.startsWith("http")) {
-                startDownload(u)
+        for (i in themeViews.indices) {
+            themeViews[i].setOnClickListener {
+                themeMode = i
+                prefs.edit().putInt("space", i).apply()
+                applyTheme()
+            }
+        }
+        omniBtn.setOnClickListener { doSearch() }
+        omniBox.setOnEditorActionListener { _, _, _ ->
+            doSearch()
+            true
+        }
+        nowPlayingBtn.setOnClickListener {
+            val c = controller
+            if (c != null && c.mediaItemCount > 0) {
+                showPlayerOverlay(c, currentIsVideo)
             } else {
-                Toast.makeText(this, "Open a video page first", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Nothing is playing", Toast.LENGTH_SHORT).show()
+            }
+        }
+        downloadNowBtn.setOnClickListener {
+            val u = if (webOpen) (web.url ?: "") else ""
+            if (u.startsWith("http")) {
+                showActions(u, "This page", null)
+            } else {
+                Toast.makeText(this, "Open a site and a video first", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -432,8 +408,23 @@ class MainActivity : Activity() {
         selectTab(0)
         handleIntent(intent)
         showSplash(root)
+        requestNotifPermission()
+        startEngine()
+    }
 
-        // Engine setup
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    override fun onDestroy() {
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controller = null
+        super.onDestroy()
+    }
+
+    private fun startEngine() {
         ready = false
         updateButtons()
         setStatus("Getting ready...")
@@ -445,11 +436,15 @@ class MainActivity : Activity() {
                 runOnUiThread { setStatus("Setup error: ${e.message}") }
                 return@Thread
             }
-            runOnUiThread { setStatus("Updating yt-dlp (10-30 seconds)...") }
-            try {
-                YoutubeDL.getInstance().updateYoutubeDL(application, YoutubeDL.UpdateChannel.NIGHTLY)
-            } catch (e: Exception) {
-                // bundled version will be used
+            val last = prefs.getLong("lastUpdate", 0L)
+            if (System.currentTimeMillis() - last > 12L * 60L * 60L * 1000L) {
+                runOnUiThread { setStatus("Updating yt-dlp (once in a while, 10-30 seconds)...") }
+                try {
+                    YoutubeDL.getInstance().updateYoutubeDL(application, YoutubeDL.UpdateChannel.NIGHTLY)
+                    prefs.edit().putLong("lastUpdate", System.currentTimeMillis()).apply()
+                } catch (e: Exception) {
+                    // bundled version will be used
+                }
             }
             runOnUiThread {
                 ready = true
@@ -459,38 +454,36 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleIntent(intent)
-    }
-
     private fun handleIntent(i: Intent?) {
         if (i == null) return
         if (i.action == Intent.ACTION_SEND) {
             val t = i.getStringExtra(Intent.EXTRA_TEXT)
             if (t != null) {
-                linkBox.setText(extractUrl(t))
-                selectTab(1)
+                omniBox.setText(extractUrl(t))
+                selectTab(0)
             }
         } else if (i.action == Intent.ACTION_VIEW) {
             val u = i.dataString
             if (u != null && u.startsWith("http")) {
-                selectTab(2)
-                web.loadUrl(u)
+                selectTab(1)
+                openSite(u)
             }
         }
     }
 
-    override fun onDestroy() {
-        if (isFinishing) stopService(Intent(this, PlaybackService::class.java))
-        super.onDestroy()
+    private fun requestNotifPermission() {
+        if (Build.VERSION.SDK_INT >= 33 && !askedNotif &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            askedNotif = true
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        }
     }
 
-    // ---------- Theme ----------
+    // ---------- Theme / tabs ----------
 
     private fun applyTheme() {
-        galaxy.applyDark(dark)
+        galaxy.applyMode(themeMode, dark)
         window.setBackgroundDrawable(ColorDrawable(Color.parseColor(if (dark) "#000004" else "#0B0F3B")))
         window.navigationBarColor = Color.parseColor(if (dark) "#04021A" else "#2A0B6B")
         bottomBar.setBackgroundColor(Color.parseColor(if (dark) "#66000000" else "#33000000"))
@@ -498,27 +491,33 @@ class MainActivity : Activity() {
         val stroke = if (dark) "#44FFFFFF" else "#66FFFFFF"
         val bFill = if (dark) "#33FFFFFF" else "#44FFFFFF"
         val bStroke = if (dark) "#55FFFFFF" else "#88FFFFFF"
-        for (box in listOf(linkBox, searchBox, queryBox)) {
+        for (box in listOf(omniBox, searchBox)) {
             box.background = glass(16, fill, stroke)
             box.setPadding(dpi(14), dpi(10), dpi(14), dpi(10))
             box.setTextColor(Color.WHITE)
             box.setHintTextColor(Color.parseColor("#CCFFFFFF"))
         }
-        for (b in listOf(button, goBtn, queryBtn, downloadNowBtn, btnBack, btnFwd, btnReload, btnDesktop)) {
+        for (b in listOf(omniBtn, goBtn, downloadNowBtn, nowPlayingBtn, btnSites, btnBack, btnFwd, btnReload, btnDesktop)) {
             b.background = glass(14, bFill, bStroke)
             b.setPadding(dpi(10), dpi(10), dpi(10), dpi(10))
             b.setTextColor(Color.WHITE)
         }
-        for (c in chips) {
-            c.background = glass(16, fill, stroke)
-            c.setPadding(dpi(14), dpi(8), dpi(14), dpi(8))
-        }
         bar.progressTintList = ColorStateList.valueOf(Color.WHITE)
         bar.progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#55FFFFFF"))
-        barSearch.progressTintList = ColorStateList.valueOf(Color.WHITE)
-        barSearch.progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#55FFFFFF"))
         web.setBackgroundColor(if (dark) Color.BLACK else Color.WHITE)
         styleTabs()
+        styleSubTabs()
+        styleThemeViews()
+    }
+
+    private fun styleThemeViews() {
+        for (k in themeViews.indices) {
+            if (k == themeMode) {
+                themeViews[k].background = glass(16, "#55FFFFFF", "#99FFFFFF")
+            } else {
+                themeViews[k].setBackgroundColor(Color.TRANSPARENT)
+            }
+        }
     }
 
     private fun styleTabs() {
@@ -531,16 +530,26 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun styleSubTabs() {
+        for (k in subTabs.indices) {
+            if (k == libMode) {
+                subTabs[k].background = glass(16, "#55FFFFFF", "#99FFFFFF")
+            } else {
+                subTabs[k].setBackgroundColor(Color.TRANSPARENT)
+            }
+        }
+    }
+
     private fun selectTab(i: Int) {
         currentTab = i
         for (k in panels.indices) {
             panels[k].visibility = if (k == i) View.VISIBLE else View.GONE
         }
         styleTabs()
-        if (i == 3) {
+        if (i == 2) {
             refreshFiles()
-            if (!hasMediaPermission() && !askedPermission) {
-                askedPermission = true
+            if (!hasMediaPermission() && !askedMedia) {
+                askedMedia = true
                 requestMediaPermission()
             }
         }
@@ -555,34 +564,57 @@ class MainActivity : Activity() {
             }
         }
 
-    private fun linkSpinners(a: Spinner, b: Spinner) {
-        a.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (b.selectedItemPosition != position) b.setSelection(position)
-            }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-        }
-    }
-
     private fun setStatus(t: String) {
         status.text = t
         browseStatus.text = t
-        searchStatus.text = t
     }
 
     private fun updateButtons() {
-        val on = ready && !busy
-        button.isEnabled = on
-        downloadNowBtn.isEnabled = on
+        omniBtn.isEnabled = ready
+        downloadNowBtn.isEnabled = ready
+    }
+
+    private fun hideKeyboard(v: View) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(v.windowToken, 0)
+    }
+
+    // ---------- Images (thumbnails, favicons) ----------
+
+    private fun fetchBitmap(url: String): Bitmap? {
+        val conn = URL(url).openConnection()
+        conn.connectTimeout = 8000
+        conn.readTimeout = 8000
+        return conn.getInputStream().use { BitmapFactory.decodeStream(it) }
+    }
+
+    private fun loadImage(key: String, iv: ImageView, loader: () -> Bitmap?) {
+        iv.tag = key
+        val cached = imageCache[key]
+        if (cached != null) {
+            iv.setImageBitmap(cached)
+            return
+        }
+        iv.setImageDrawable(null)
+        Thread {
+            try {
+                val bmp = loader()
+                if (bmp != null) {
+                    imageCache[key] = bmp
+                    runOnUiThread { if (iv.tag == key) iv.setImageBitmap(bmp) }
+                }
+            } catch (e: Exception) {
+                // stays empty
+            }
+        }.start()
     }
 
     // ---------- Splash ----------
 
     private fun showSplash(root: ViewGroup) {
         val splash = FrameLayout(this)
-        val bg = GalaxyBackgroundView(this)
-        bg.applyDark(dark)
+        val bg = SpaceBackgroundView(this)
+        bg.applyMode(themeMode, dark)
         splash.addView(bg, FrameLayout.LayoutParams(MATCH, MATCH))
         val box = LinearLayout(this)
         box.orientation = LinearLayout.VERTICAL
@@ -628,7 +660,7 @@ class MainActivity : Activity() {
             .start()
     }
 
-    // ---------- Browser ----------
+    // ---------- Browser (sites home + web) ----------
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupBrowser() {
@@ -650,7 +682,7 @@ class MainActivity : Activity() {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                if (url != null && !searchBox.hasFocus()) searchBox.setText(url)
+                if (url != null && url != "about:blank" && !searchBox.hasFocus()) searchBox.setText(url)
             }
         }
         web.webChromeClient = object : WebChromeClient() {
@@ -674,9 +706,12 @@ class MainActivity : Activity() {
             directDownload(url, userAgent, contentDisposition, mimetype)
         }
 
-        btnBack.setOnClickListener { if (web.canGoBack()) web.goBack() }
-        btnFwd.setOnClickListener { if (web.canGoForward()) web.goForward() }
-        btnReload.setOnClickListener { web.reload() }
+        btnSites.setOnClickListener { showSiteHome() }
+        btnBack.setOnClickListener {
+            if (webOpen && web.canGoBack()) web.goBack() else showSiteHome()
+        }
+        btnFwd.setOnClickListener { if (webOpen && web.canGoForward()) web.goForward() }
+        btnReload.setOnClickListener { if (webOpen) web.reload() }
         btnDesktop.setOnClickListener {
             desktopMode = !desktopMode
             val ws = web.settings
@@ -687,15 +722,87 @@ class MainActivity : Activity() {
             } else {
                 ws.userAgentString = defaultUa
             }
-            btnDesktop.text = if (desktopMode) "Mobile site" else "Desktop site"
-            web.reload()
+            btnDesktop.text = if (desktopMode) "Mobile" else "Desktop"
+            if (webOpen) web.reload()
         }
         goBtn.setOnClickListener { goSearch() }
         searchBox.setOnEditorActionListener { _, _, _ ->
             goSearch()
             true
         }
-        web.loadUrl("https://m.youtube.com")
+    }
+
+    private fun buildSiteGrid() {
+        siteGrid.removeAllViews()
+        val perRow = 4
+        var i = 0
+        while (i < sites.size) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            for (k in 0 until perRow) {
+                val idx = i + k
+                val cell = LinearLayout(this)
+                cell.orientation = LinearLayout.VERTICAL
+                cell.gravity = Gravity.CENTER_HORIZONTAL
+                cell.setPadding(0, dpi(10), 0, dpi(10))
+                if (idx < sites.size) {
+                    val (name, url, domain) = sites[idx]
+                    val tile = FrameLayout(this)
+                    tile.background = glass(18, "#33FFFFFF", "#55FFFFFF")
+                    val icon = ImageView(this)
+                    icon.scaleType = ImageView.ScaleType.FIT_CENTER
+                    tile.addView(icon, FrameLayout.LayoutParams(dpi(36), dpi(36), Gravity.CENTER))
+                    loadImage("fav:" + domain, icon) {
+                        fetchBitmap("https://www.google.com/s2/favicons?sz=128&domain=" + domain)
+                    }
+                    cell.addView(tile, LinearLayout.LayoutParams(dpi(60), dpi(60)))
+                    val label = TextView(this)
+                    label.text = name
+                    label.textSize = 11f
+                    label.setTextColor(Color.WHITE)
+                    label.gravity = Gravity.CENTER
+                    label.maxLines = 1
+                    label.setPadding(0, dpi(4), 0, 0)
+                    cell.addView(label, LinearLayout.LayoutParams(WRAP, WRAP))
+                    cell.setOnClickListener { openSite(url) }
+                }
+                row.addView(cell, LinearLayout.LayoutParams(0, WRAP, 1f))
+            }
+            siteGrid.addView(row, LinearLayout.LayoutParams(MATCH, WRAP))
+            i += perRow
+        }
+    }
+
+    private fun openSite(url: String) {
+        webOpen = true
+        siteHome.visibility = View.GONE
+        web.visibility = View.VISIBLE
+        web.loadUrl(url)
+    }
+
+    private fun showSiteHome() {
+        webOpen = false
+        web.visibility = View.GONE
+        web.loadUrl("about:blank")
+        web.clearHistory()
+        siteHome.visibility = View.VISIBLE
+        searchBox.setText("")
+    }
+
+    private fun goSearch() {
+        val q = searchBox.text.toString().trim()
+        if (q.isEmpty()) return
+        val host = Uri.parse(web.url ?: "").host ?: ""
+        val target = when {
+            q.startsWith("http://") || q.startsWith("https://") -> q
+            q.contains(".") && !q.contains(" ") -> "https://$q"
+            webOpen && host.contains("youtube.com") ->
+                "https://m.youtube.com/results?search_query=" + URLEncoder.encode(q, "UTF-8")
+            else -> "https://www.google.com/search?q=" + URLEncoder.encode(q, "UTF-8")
+        }
+        hideKeyboard(searchBox)
+        searchBox.clearFocus()
+        openSite(target)
     }
 
     private fun hideCustomView() {
@@ -706,23 +813,7 @@ class MainActivity : Activity() {
         customCallback = null
     }
 
-    private fun goSearch() {
-        val q = searchBox.text.toString().trim()
-        if (q.isEmpty()) return
-        val host = Uri.parse(web.url ?: "").host ?: ""
-        val target = when {
-            q.startsWith("http://") || q.startsWith("https://") -> q
-            q.contains(".") && !q.contains(" ") -> "https://$q"
-            host.contains("youtube.com") -> "https://m.youtube.com/results?search_query=" + URLEncoder.encode(q, "UTF-8")
-            else -> "https://www.google.com/search?q=" + URLEncoder.encode(q, "UTF-8")
-        }
-        web.loadUrl(target)
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.hideSoftInputFromWindow(searchBox.windowToken, 0)
-        searchBox.clearFocus()
-    }
-
-    // Direct file links (pdf, zip, mp4, apk...) opened in the browser
+    // Direct file links (pdf, zip, mp4, ...) opened in the browser
     private fun directDownload(url: String, userAgent: String?, disposition: String?, mime: String?) {
         try {
             val name = URLUtil.guessFileName(url, disposition, mime)
@@ -742,10 +833,12 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (customView != null) {
+        if (playerBox?.visibility == View.VISIBLE) {
+            closePlayer()
+        } else if (customView != null) {
             hideCustomView()
-        } else if (currentTab == 2 && web.canGoBack()) {
-            web.goBack()
+        } else if (currentTab == 1 && webOpen) {
+            if (web.canGoBack()) web.goBack() else showSiteHome()
         } else if (currentTab != 0) {
             selectTab(0)
         } else {
@@ -753,24 +846,62 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------- Search ----------
+    // ---------- Home: one box for search or link ----------
 
-    private fun hideKeyboard(v: View) {
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.hideSoftInputFromWindow(v.windowToken, 0)
+    private fun setupResults() {
+        resultAdapter = object : ArrayAdapter<SearchItem>(this@MainActivity, 0, results) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val item = getItem(position)!!
+                val ctx = this@MainActivity
+                val row = LinearLayout(ctx)
+                row.orientation = LinearLayout.HORIZONTAL
+                row.gravity = Gravity.CENTER_VERTICAL
+                row.setPadding(dpi(6), dpi(8), dpi(6), dpi(8))
+                val img = ImageView(ctx)
+                img.scaleType = ImageView.ScaleType.CENTER_CROP
+                img.setBackgroundColor(Color.parseColor("#33FFFFFF"))
+                row.addView(img, LinearLayout.LayoutParams(dpi(128), dpi(72)))
+                loadImage("yt:" + item.id, img) {
+                    fetchBitmap("https://i.ytimg.com/vi/" + item.id + "/mqdefault.jpg")
+                }
+                val col = LinearLayout(ctx)
+                col.orientation = LinearLayout.VERTICAL
+                col.setPadding(dpi(10), 0, dpi(4), 0)
+                val t = TextView(ctx)
+                t.text = item.title
+                t.textSize = 14f
+                t.setTextColor(Color.WHITE)
+                t.maxLines = 3
+                t.ellipsize = TextUtils.TruncateAt.END
+                val m = TextView(ctx)
+                m.text = listOf(item.channel, item.duration).filter { it.isNotEmpty() }.joinToString("  |  ")
+                m.textSize = 12f
+                m.setTextColor(Color.parseColor("#CCFFFFFF"))
+                m.maxLines = 1
+                col.addView(t)
+                col.addView(m)
+                row.addView(col, LinearLayout.LayoutParams(0, WRAP, 1f))
+                row.setOnClickListener {
+                    showActions(item.url, item.title, "https://i.ytimg.com/vi/" + item.id + "/mqdefault.jpg")
+                }
+                return row
+            }
+        }
+        resultList.adapter = resultAdapter
     }
 
-    private fun watch(item: SearchItem) {
-        selectTab(2)
-        web.loadUrl("https://m.youtube.com/watch?v=" + item.id)
+    private fun extractUrl(text: String): String {
+        val m = Regex("https?://\\S+").find(text)
+        return (m?.value ?: text).trim()
     }
 
     private fun doSearch() {
-        val q = queryBox.text.toString().trim()
+        val q = omniBox.text.toString().trim()
         if (q.isEmpty()) return
-        hideKeyboard(queryBox)
-        if (q.startsWith("http://") || q.startsWith("https://")) {
-            startDownload(q)
+        hideKeyboard(omniBox)
+        val link = extractUrl(q)
+        if (link.startsWith("http://") || link.startsWith("https://")) {
+            showActions(link, "What do you want to do with this link?", null)
             return
         }
         if (!ready) {
@@ -779,8 +910,8 @@ class MainActivity : Activity() {
         }
         if (searching) return
         searching = true
-        queryBtn.isEnabled = false
-        searchHint.visibility = View.GONE
+        omniBtn.isEnabled = false
+        hint.visibility = View.GONE
         setStatus("Searching...")
         Thread {
             var found: List<SearchItem> = emptyList()
@@ -802,12 +933,12 @@ class MainActivity : Activity() {
             }
             runOnUiThread {
                 searching = false
-                queryBtn.isEnabled = true
+                omniBtn.isEnabled = ready
                 if (found.isNotEmpty()) {
                     results.clear()
                     results.addAll(found)
                     resultAdapter.notifyDataSetChanged()
-                    setStatus("Found " + found.size + " results. Tap Download on any video.")
+                    setStatus("Found " + found.size + " results. Tap one to play or download.")
                 } else {
                     setStatus(if (err.isNotEmpty()) "Search error: " + err else "No results found")
                 }
@@ -837,45 +968,225 @@ class MainActivity : Activity() {
         return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%d:%02d", m, s)
     }
 
-    private fun loadThumb(id: String, iv: ImageView) {
-        iv.tag = id
-        val cached = thumbCache[id]
-        if (cached != null) {
-            iv.setImageBitmap(cached)
+    private fun showActions(url: String, title: String, thumb: String?) {
+        val items = arrayOf(
+            "Play video",
+            "Play music",
+            "Download video",
+            "Download music (MP3 with cover)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> playStream(url, title, thumb, false)
+                    1 -> playStream(url, title, thumb, true)
+                    2 -> startDownload(url, false)
+                    else -> startDownload(url, true)
+                }
+            }
+            .show()
+    }
+
+    // ---------- Own player (video + music) ----------
+
+    private fun buildItem(uri: Uri, title: String, art: String?): MediaItem {
+        val md = MediaMetadata.Builder().setTitle(title)
+        if (art != null) md.setArtworkUri(Uri.parse(art))
+        return MediaItem.Builder().setUri(uri).setMediaMetadata(md.build()).build()
+    }
+
+    private fun withController(action: (MediaController) -> Unit) {
+        val c = controller
+        if (c != null) {
+            action(c)
             return
         }
-        Thread {
+        val token = SessionToken(this, ComponentName(this, MusicService::class.java))
+        val f = MediaController.Builder(this, token).buildAsync()
+        controllerFuture = f
+        f.addListener({
             try {
-                val conn = URL("https://i.ytimg.com/vi/" + id + "/mqdefault.jpg").openConnection()
-                conn.connectTimeout = 8000
-                conn.readTimeout = 8000
-                val bmp = conn.getInputStream().use { BitmapFactory.decodeStream(it) }
-                if (bmp != null) {
-                    thumbCache[id] = bmp
-                    runOnUiThread { if (iv.tag == id) iv.setImageBitmap(bmp) }
-                }
+                val mc = f.get()
+                controller = mc
+                action(mc)
             } catch (e: Exception) {
-                // thumbnail stays empty
+                Toast.makeText(this, "Could not start the player", Toast.LENGTH_LONG).show()
+            }
+        }, Executor { r -> mainHandler.post(r) })
+    }
+
+    private fun openPlayer(items: List<MediaItem>, start: Int, video: Boolean) {
+        withController { mc ->
+            mc.setMediaItems(items, start, 0L)
+            mc.prepare()
+            mc.play()
+            showPlayerOverlay(mc, video)
+        }
+    }
+
+    private fun showPlayerOverlay(mc: MediaController, video: Boolean) {
+        currentIsVideo = video
+        try {
+            if (playerView == null) {
+                val pv = PlayerView(this)
+                pv.setBackgroundColor(Color.BLACK)
+                val box = FrameLayout(this)
+                box.setBackgroundColor(Color.BLACK)
+                box.addView(pv, FrameLayout.LayoutParams(MATCH, MATCH))
+                val close = Button(this)
+                close.text = "Close"
+                close.setTextColor(Color.WHITE)
+                close.background = glass(14, "#66000000", "#88FFFFFF")
+                close.setPadding(dpi(14), dpi(8), dpi(14), dpi(8))
+                close.setOnClickListener { closePlayer() }
+                val lp = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START)
+                lp.setMargins(dpi(12), dpi(28), 0, 0)
+                box.addView(close, lp)
+                findViewById<ViewGroup>(android.R.id.content).addView(box, ViewGroup.LayoutParams(MATCH, MATCH))
+                playerView = pv
+                playerBox = box
+            }
+            val pv = playerView!!
+            pv.player = mc
+            pv.controllerShowTimeoutMs = if (video) 3000 else 0
+            pv.showController()
+            playerBox!!.visibility = View.VISIBLE
+        } catch (e: Throwable) {
+            Toast.makeText(this, "Player error: " + e.message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun closePlayer() {
+        playerBox?.visibility = View.GONE
+        if (currentIsVideo) controller?.pause()
+        playerView?.player = null
+    }
+
+    // Play directly inside Pallavi (no YouTube site or app)
+    private fun playStream(url: String, title: String, thumb: String?, audio: Boolean) {
+        if (!ready) {
+            setStatus("Please wait, getting ready...")
+            return
+        }
+        setStatus("Loading stream...")
+        Thread {
+            var direct: String? = null
+            var err = ""
+            for (attempt in 0..1) {
+                try {
+                    val req = YoutubeDLRequest(url)
+                    req.addOption("--no-playlist")
+                    req.addOption(
+                        "-f",
+                        if (audio) "ba[ext=m4a]/ba/b" else "b[height<=720][ext=mp4]/b[ext=mp4]/b"
+                    )
+                    req.addOption("-g")
+                    if (attempt == 1) req.addOption("--extractor-args", "youtube:player_client=tv,android_vr")
+                    val resp = YoutubeDL.getInstance().execute(req)
+                    direct = resp.out.lines().firstOrNull { it.trim().startsWith("http") }?.trim()
+                    if (direct != null) break
+                } catch (e: Exception) {
+                    val msg = e.message ?: "Unknown error"
+                    err = msg.lines().lastOrNull { it.startsWith("ERROR") } ?: msg.take(200)
+                }
+            }
+            runOnUiThread {
+                val d = direct
+                if (d == null) {
+                    setStatus("Could not stream this one. Try Download instead. $err")
+                } else {
+                    setStatus(if (audio) "Playing music" else "Playing video")
+                    openPlayer(listOf(buildItem(Uri.parse(d), title, thumb)), 0, !audio)
+                }
             }
         }.start()
     }
 
-    // ---------- Background play ----------
+    // ---------- Library: Music / Videos / Other ----------
 
-    private fun startBackground() {
-        try {
-            if (Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
-            }
-            startForegroundService(Intent(this, PlaybackService::class.java))
-        } catch (e: Exception) {
-            Toast.makeText(this, "Could not start background play", Toast.LENGTH_LONG).show()
-        }
+    private fun uriOf(f: DlFile): Uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, f.id)
+
+    private fun kindOf(f: DlFile): Int {
+        val m = f.mime.lowercase()
+        if (m.startsWith("audio")) return 0
+        if (m.startsWith("video")) return 1
+        val ext = f.name.substringAfterLast('.', "").lowercase()
+        if (ext in setOf("mp3", "m4a", "opus", "ogg", "flac", "wav", "aac")) return 0
+        if (ext in setOf("mp4", "mkv", "webm", "mov", "avi", "3gp")) return 1
+        return 2
     }
 
-    // ---------- Files ----------
+    private fun setupLibrary() {
+        libAdapter = object : ArrayAdapter<DlFile>(this@MainActivity, 0, shown) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val f = getItem(position)!!
+                val ctx = this@MainActivity
+                val row = LinearLayout(ctx)
+                row.orientation = LinearLayout.HORIZONTAL
+                row.gravity = Gravity.CENTER_VERTICAL
+                row.setPadding(dpi(6), dpi(8), dpi(6), dpi(8))
+                val img = ImageView(ctx)
+                img.scaleType = ImageView.ScaleType.CENTER_CROP
+                img.setBackgroundColor(Color.parseColor("#33FFFFFF"))
+                row.addView(img, LinearLayout.LayoutParams(dpi(96), dpi(54)))
+                if (kindOf(f) != 2) {
+                    loadImage("loc:" + f.id, img) {
+                        contentResolver.loadThumbnail(uriOf(f), Size(dpi(120), dpi(68)), null)
+                    }
+                }
+                val col = LinearLayout(ctx)
+                col.orientation = LinearLayout.VERTICAL
+                col.setPadding(dpi(10), 0, dpi(4), 0)
+                val t = TextView(ctx)
+                t.text = f.name.substringBeforeLast('.', f.name)
+                t.textSize = 14f
+                t.setTextColor(Color.WHITE)
+                t.maxLines = 2
+                t.ellipsize = TextUtils.TruncateAt.END
+                val m = TextView(ctx)
+                m.text = Formatter.formatShortFileSize(ctx, f.size)
+                m.textSize = 12f
+                m.setTextColor(Color.parseColor("#CCFFFFFF"))
+                col.addView(t)
+                col.addView(m)
+                row.addView(col, LinearLayout.LayoutParams(0, WRAP, 1f))
+                row.setOnClickListener { onLibClick(position) }
+                row.setOnLongClickListener {
+                    confirmDelete(f)
+                    true
+                }
+                return row
+            }
+        }
+        libList.adapter = libAdapter
+    }
+
+    private fun onLibClick(pos: Int) {
+        if (pos < 0 || pos >= shown.size) return
+        if (libMode == 2) {
+            openFile(shown[pos])
+            return
+        }
+        val items = shown.map {
+            buildItem(uriOf(it), it.name.substringBeforeLast('.', it.name), null)
+        }
+        openPlayer(items, pos, libMode == 1)
+    }
+
+    private fun showLib() {
+        shown.clear()
+        shown.addAll(
+            when (libMode) {
+                0 -> musicFiles
+                1 -> videoFiles
+                else -> otherFiles
+            }
+        )
+        libAdapter.notifyDataSetChanged()
+        libEmpty.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
+        styleSubTabs()
+    }
 
     private fun hasMediaPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= 33) {
@@ -903,7 +1214,9 @@ class MainActivity : Activity() {
     }
 
     private fun refreshFiles() {
-        files.clear()
+        musicFiles.clear()
+        videoFiles.clear()
+        otherFiles.clear()
         try {
             val proj = arrayOf(
                 MediaStore.Downloads._ID,
@@ -921,27 +1234,28 @@ class MainActivity : Activity() {
                 val iSize = c.getColumnIndexOrThrow(MediaStore.Downloads.SIZE)
                 val iMime = c.getColumnIndexOrThrow(MediaStore.Downloads.MIME_TYPE)
                 while (c.moveToNext()) {
-                    files.add(
-                        DlFile(
-                            c.getLong(iId),
-                            c.getString(iName) ?: "file",
-                            c.getLong(iSize),
-                            c.getString(iMime) ?: "*/*"
-                        )
+                    val f = DlFile(
+                        c.getLong(iId),
+                        c.getString(iName) ?: "file",
+                        c.getLong(iSize),
+                        c.getString(iMime) ?: "*/*"
                     )
+                    when (kindOf(f)) {
+                        0 -> musicFiles.add(f)
+                        1 -> videoFiles.add(f)
+                        else -> otherFiles.add(f)
+                    }
                 }
             }
         } catch (e: Exception) {
-            // list stays empty
+            // lists stay empty
         }
-        fileAdapter.notifyDataSetChanged()
-        emptyText.visibility = if (files.isEmpty()) View.VISIBLE else View.GONE
+        showLib()
     }
 
     private fun openFile(f: DlFile) {
-        val uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, f.id)
         val i = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, f.mime)
+            .setDataAndType(uriOf(f), f.mime)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         try {
             startActivity(i)
@@ -956,8 +1270,7 @@ class MainActivity : Activity() {
             .setMessage(f.name)
             .setPositiveButton("Delete") { _, _ ->
                 try {
-                    val uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, f.id)
-                    contentResolver.delete(uri, null, null)
+                    contentResolver.delete(uriOf(f), null, null)
                     refreshFiles()
                 } catch (e: Exception) {
                     Toast.makeText(this, "Could not delete this file", Toast.LENGTH_LONG).show()
@@ -969,25 +1282,30 @@ class MainActivity : Activity() {
 
     // ---------- Download ----------
 
-    private fun extractUrl(text: String): String {
-        val m = Regex("https?://\\S+").find(text)
-        return (m?.value ?: text).trim()
-    }
-
-    private fun buildRequest(url: String, tmp: File, choice: Int, attempt: Int): YoutubeDLRequest {
+    private fun buildRequest(url: String, tmp: File, choice: Int, attempt: Int, audio: Boolean): YoutubeDLRequest {
         val req = YoutubeDLRequest(url)
         req.addOption("--no-playlist")
         req.addOption("--retries", "3")
         req.addOption("--socket-timeout", "30")
+        req.addOption("-N", "8")
+        req.addOption("--throttled-rate", "200K")
         req.addOption("-o", tmp.absolutePath + "/%(title).80s.%(ext)s")
 
         if (attempt >= 1) {
             req.addOption("--extractor-args", "youtube:player_client=tv,android_vr")
         }
 
-        if (choice == labels.size - 1) {
+        if (audio) {
+            req.addOption("-f", "ba/b")
             req.addOption("-x")
             req.addOption("--audio-format", "mp3")
+            req.addOption("--audio-quality", "2")
+            if (attempt == 0) {
+                // cover art + tags inside the MP3 (first try only; retries skip it)
+                req.addOption("--embed-thumbnail")
+                req.addOption("--convert-thumbnails", "jpg")
+                req.addOption("--embed-metadata")
+            }
             return req
         }
 
@@ -1003,7 +1321,7 @@ class MainActivity : Activity() {
         return req
     }
 
-    private fun startDownload(urlArg: String? = null) {
+    private fun startDownload(url: String, audio: Boolean) {
         if (busy) {
             Toast.makeText(this, "A download is already running", Toast.LENGTH_SHORT).show()
             return
@@ -1012,25 +1330,26 @@ class MainActivity : Activity() {
             setStatus("Please wait, getting ready...")
             return
         }
-        val url = extractUrl(urlArg ?: linkBox.text.toString())
-        if (!url.startsWith("http")) {
-            setStatus("Please enter a valid link")
-            return
-        }
-        if (urlArg != null) linkBox.setText(url)
         val tmp = File(getExternalFilesDir(null), "tmp")
         val choice = quality.selectedItemPosition
+        val label = if (audio) "Music" else "Video"
+        val nm = getSystemService(NotificationManager::class.java)
 
         busy = true
-        updateButtons()
         bar.progress = 0
-        barSearch.progress = 0
-        setStatus("Starting download...")
-        if (!bgSwitch.isChecked) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        setStatus("Starting $label download...")
+        Notifs.ensureChannels(this)
+        try {
+            startForegroundService(Intent(this, DownloadService::class.java))
+        } catch (e: Exception) {
+            // download still runs while the app is open
+        }
 
         Thread {
             var lastError = "Unknown error"
             var done = false
+            var lastNotif = 0L
+            var lastP = -1
             for (attempt in 0..2) {
                 try {
                     tmp.deleteRecursively()
@@ -1038,17 +1357,26 @@ class MainActivity : Activity() {
                     if (attempt > 0) {
                         runOnUiThread { setStatus("Trying another method (${attempt + 1}/3)...") }
                     }
-                    val req = buildRequest(url, tmp, choice, attempt)
+                    val req = buildRequest(url, tmp, choice, attempt, audio)
                     YoutubeDL.getInstance().execute(req) { progress, _, _ ->
+                        val p = progress.toInt().coerceIn(0, 100)
+                        val now = System.currentTimeMillis()
+                        if (p != lastP && now - lastNotif > 800L) {
+                            lastP = p
+                            lastNotif = now
+                            nm.notify(
+                                Notifs.ID_PROGRESS,
+                                Notifs.progress(this@MainActivity, label + " " + p + "%", p)
+                            )
+                        }
                         runOnUiThread {
-                            val p = progress.toInt().coerceIn(0, 100)
                             bar.progress = p
-                            barSearch.progress = p
-                            setStatus("Downloading: $p%")
+                            setStatus("Downloading $label: $p%")
                         }
                     }
+                    val skip = setOf("jpg", "jpeg", "png", "webp", "vtt", "srt", "json", "part", "ytdl", "temp")
                     val found = tmp.listFiles()
-                        ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
+                        ?.filter { it.isFile && it.extension.lowercase() !in skip }
                         ?: emptyList()
                     if (found.isEmpty()) throw Exception("No file was downloaded")
                     runOnUiThread { setStatus("Saving file...") }
@@ -1064,25 +1392,28 @@ class MainActivity : Activity() {
                 }
             }
             runOnUiThread {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                stopService(Intent(this, DownloadService::class.java))
                 busy = false
-                updateButtons()
                 if (done) {
                     bar.progress = 100
-                    barSearch.progress = 100
-                    setStatus("Done! Find it in the Files tab (Downloads / Pallavi).")
+                    setStatus("Done! Find it in the Library tab ($label).")
+                    nm.notify(Notifs.ID_DONE, Notifs.done(this, "$label download complete", true))
                     refreshFiles()
                 } else {
                     setStatus("Error: $lastError")
+                    nm.notify(Notifs.ID_DONE, Notifs.done(this, "Download failed", false))
                 }
             }
         }.start()
     }
 
     private fun saveToDownloads(file: File) {
-        val mime = URLConnection.guessContentTypeFromName(file.name) ?: when {
-            file.name.endsWith(".mkv") -> "video/x-matroska"
-            file.name.endsWith(".mp3") -> "audio/mpeg"
+        val ext = file.name.substringAfterLast('.', "").lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when (ext) {
+            "mkv" -> "video/x-matroska"
+            "opus" -> "audio/opus"
+            "m4a" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
             else -> "application/octet-stream"
         }
         val values = ContentValues().apply {
@@ -1097,20 +1428,41 @@ class MainActivity : Activity() {
     }
 }
 
-/** Animated galaxy: deep-space gradient, drifting nebula, twinkling stars, rotating spiral galaxy, shooting stars. */
-class GalaxyBackgroundView(context: Context) : View(context) {
+/** Animated space background: a realistic galaxy (Milky Way band, nebulae, spiral galaxy) or the Solar System. */
+class SpaceBackgroundView(context: Context) : View(context) {
 
     private val twoPi = (2.0 * PI).toFloat()
     private val density = context.resources.displayMetrics.density
+
+    private var mode = 0 // 0 = galaxy, 1 = solar system
+    private var isDarkTheme = true
+    private var phase = 0f
+
     private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val blobPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shaderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#D9C9A0")
+        alpha = 150
+    }
+    private val beltPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#C8B8A6")
+        alpha = 170
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val bandPaints = Array(2) { Paint(Paint.ANTI_ALIAS_FLAG) }
+    private val gPaints = Array(4) { Paint(Paint.ANTI_ALIAS_FLAG) }
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val meteorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val dotPaints = Array(3) { Paint(Paint.ANTI_ALIAS_FLAG) }
+    private val rect = RectF()
 
-    private val starCount = 150
+    // ----- stars (both modes)
+    private val starCount = 220
     private val starX = FloatArray(starCount)
     private val starY = FloatArray(starCount)
     private val starSize = FloatArray(starCount)
@@ -1119,45 +1471,167 @@ class GalaxyBackgroundView(context: Context) : View(context) {
     private val starOff = FloatArray(starCount)
     private val starAlpha = IntArray(starCount)
     private val starColor = IntArray(starCount)
+    private val starBright = BooleanArray(starCount)
 
-    private val dotN = 360
+    // ----- Milky Way band
+    private val bandCount = 360
+    private val bandX = FloatArray(bandCount)
+    private val bandY = FloatArray(bandCount)
+    private val bandPts = Array(2) { FloatArray(bandCount) }
+    private val dustCount = 7
+    private val dustX = FloatArray(dustCount)
+    private val dustY = FloatArray(dustCount)
+    private val dustS = FloatArray(dustCount)
+    private var dustBase = 0f
+    private var bandShader: LinearGradient? = null
+    private var dustShader: RadialGradient? = null
+
+    // ----- nebula clouds
+    private val cloudCount = 5
+    private val cloudHex = arrayOf("#E91E63", "#3F7FFF", "#00BCD4", "#7B1FA2", "#FF8F00")
+    private val cloudAlpha = intArrayOf(56, 50, 38, 62, 26)
+    private val cloudRf = floatArrayOf(0.42f, 0.46f, 0.36f, 0.50f, 0.30f)
+    private val cloudX = floatArrayOf(0.22f, 0.78f, 0.70f, 0.30f, 0.55f)
+    private val cloudY = floatArrayOf(0.30f, 0.22f, 0.74f, 0.68f, 0.48f)
+    private val cloudRad = FloatArray(cloudCount)
+    private var cloudShaders: List<RadialGradient> = emptyList()
+    private var cloudShaders2: List<RadialGradient> = emptyList()
+
+    // ----- spiral galaxy
+    private val dotN = 720
     private val dotR = FloatArray(dotN)
     private val dotT = FloatArray(dotN)
-    private val pts = Array(3) { FloatArray(dotN / 3 * 2) }
+    private val dotFlat = FloatArray(dotN)
+    private val dotGrp = IntArray(dotN)
+    private val grpCount = IntArray(4)
+    private val gCnt = IntArray(4)
+    private var gPts: Array<FloatArray> = arrayOf()
+    private var galCx = 0f
+    private var galCy = 0f
+    private var galR = 0f
+    private val dgX = floatArrayOf(0.12f, 0.86f, 0.20f, 0.90f)
+    private val dgY = floatArrayOf(0.12f, 0.38f, 0.88f, 0.80f)
+    private val dgRot = floatArrayOf(20f, -35f, 60f, -10f)
+    private val dgSize = floatArrayOf(0.7f, 0.5f, 0.55f, 0.8f)
+    private val distantR = 22f * density
+    private val distantWarm = RadialGradient(
+        0f, 0f, distantR,
+        intArrayOf(Color.argb(150, 255, 235, 200), Color.argb(50, 255, 200, 150), 0),
+        floatArrayOf(0f, 0.35f, 1f), Shader.TileMode.CLAMP
+    )
+    private val distantCool = RadialGradient(
+        0f, 0f, distantR,
+        intArrayOf(Color.argb(140, 200, 220, 255), Color.argb(46, 160, 190, 255), 0),
+        floatArrayOf(0f, 0.35f, 1f), Shader.TileMode.CLAMP
+    )
 
-    private var phase = 0f
-    private var isDarkTheme = true
-    private var blobR = 0f
-    private var blobShaders: List<RadialGradient> = emptyList()
+    // ----- solar system
+    private val pOrbit = floatArrayOf(0.12f, 0.19f, 0.27f, 0.36f, 0.50f, 0.62f, 0.73f, 0.84f)
+    private val pSize = floatArrayOf(3.2f, 5.5f, 6.0f, 4.2f, 13f, 11f, 8f, 7.8f)
+    private val pColor = arrayOf("#B5B5B5", "#E8CDA2", "#2F6FDB", "#C1440E", "#D8B48F", "#E3CF9F", "#8FE3E8", "#3F5BD8")
+    private val pK = intArrayOf(16, 12, 9, 7, 4, 3, 2, 1)
+    private val pOff = FloatArray(8)
+    private val planetShaders = ArrayList<RadialGradient>()
+    private val beltN = 220
+    private val beltR = FloatArray(beltN)
+    private val beltA = FloatArray(beltN)
+    private val beltPts = FloatArray(beltN * 2)
+    private var sunR = 0f
+    private var sunCore: RadialGradient? = null
+    private var sunCorona: RadialGradient? = null
+
+    private fun pc(hex: String): Int = Color.parseColor(hex)
+
+    private fun mix(a: Int, b: Int, t: Float): Int {
+        val r = (Color.red(a) * (1f - t) + Color.red(b) * t).toInt()
+        val g = (Color.green(a) * (1f - t) + Color.green(b) * t).toInt()
+        val bl = (Color.blue(a) * (1f - t) + Color.blue(b) * t).toInt()
+        return Color.rgb(r, g, bl)
+    }
 
     init {
-        val rnd = Random(7)
+        val rnd = Random(11)
+
         for (i in 0 until starCount) {
             starX[i] = rnd.nextFloat()
             starY[i] = rnd.nextFloat()
-            starSize[i] = 0.6f + rnd.nextFloat() * 1.8f
+            val u = rnd.nextFloat()
+            starSize[i] = 0.5f + 2.6f * u * u * u
+            starBright[i] = starSize[i] > 1.9f
             starLayer[i] = 1 + rnd.nextInt(3)
             starTw[i] = 20 + rnd.nextInt(21)
             starOff[i] = rnd.nextFloat() * twoPi
             starAlpha[i] = 110 + rnd.nextInt(146)
-            starColor[i] = when (rnd.nextInt(5)) {
-                0 -> Color.parseColor("#BBD0FF")
-                1 -> Color.parseColor("#FFD6E8")
-                else -> Color.WHITE
+            val v = rnd.nextInt(100)
+            starColor[i] = when {
+                v < 8 -> pc("#9BB0FF")
+                v < 30 -> pc("#CAD7FF")
+                v < 60 -> Color.WHITE
+                v < 80 -> pc("#FFF4E8")
+                v < 93 -> pc("#FFD2A1")
+                else -> pc("#FFB38A")
             }
         }
-        for (i in 0 until dotN) {
-            val arm = i % 2
-            val t = (i / 2) / (dotN / 2f)
-            dotR[i] = 0.06f + 0.94f * Math.pow(t.toDouble(), 0.85).toFloat() + (rnd.nextFloat() - 0.5f) * 0.05f
-            dotT[i] = arm * PI.toFloat() + t * 5.2f + (rnd.nextFloat() - 0.5f) * 0.35f
+
+        for (i in 0 until bandCount) {
+            bandX[i] = rnd.nextFloat()
+            bandY[i] = (rnd.nextFloat() + rnd.nextFloat() + rnd.nextFloat() - 1.5f) / 1.5f
         }
-        val dotColors = intArrayOf(Color.parseColor("#E8EEFF"), Color.parseColor("#FFC8E6"), Color.parseColor("#C7B8FF"))
-        val dotAlpha = intArrayOf(220, 150, 90)
-        for (g in 0 until 3) {
-            dotPaints[g].color = dotColors[g]
-            dotPaints[g].alpha = dotAlpha[g]
-            dotPaints[g].strokeCap = Paint.Cap.ROUND
+        for (i in 0 until dustCount) {
+            dustX[i] = rnd.nextFloat()
+            dustY[i] = (rnd.nextFloat() - 0.5f) * 1.6f
+            dustS[i] = 0.6f + rnd.nextFloat() * 0.8f
+        }
+        bandPaints[0].color = pc("#DDE6FF")
+        bandPaints[0].alpha = 150
+        bandPaints[0].strokeCap = Paint.Cap.ROUND
+        bandPaints[0].strokeWidth = 1.4f * density
+        bandPaints[1].color = pc("#FFF1DC")
+        bandPaints[1].alpha = 90
+        bandPaints[1].strokeCap = Paint.Cap.ROUND
+        bandPaints[1].strokeWidth = 1.0f * density
+
+        for (i in 0 until dotN) {
+            val arm = i % 4
+            val u = rnd.nextFloat()
+            val r = 0.03f + 0.97f * Math.pow(u.toDouble(), 1.6).toFloat()
+            dotR[i] = r
+            val jitter = (rnd.nextFloat() - 0.5f) * (0.9f - 0.5f * r)
+            dotT[i] = if (r < 0.14f) rnd.nextFloat() * twoPi else arm * (twoPi / 4f) + 4.4f * r + jitter
+            dotFlat[i] = 0.38f + 0.45f * (1f - minOf(1f, r / 0.22f))
+            val grp = if (r < 0.2f) {
+                0
+            } else {
+                val v = rnd.nextFloat()
+                if (v < 0.55f) 1 else if (v < 0.85f) 2 else 3
+            }
+            dotGrp[i] = grp
+            grpCount[grp]++
+        }
+        gPts = Array(4) { FloatArray(maxOf(2, grpCount[it] * 2)) }
+        val gColors = arrayOf("#FFE2A8", "#BFD2FF", "#FFFFFF", "#FFB0D0")
+        val gAlpha = intArrayOf(210, 190, 120, 160)
+        for (g in 0 until 4) {
+            gPaints[g].color = pc(gColors[g])
+            gPaints[g].alpha = gAlpha[g]
+            gPaints[g].strokeCap = Paint.Cap.ROUND
+        }
+
+        for (i in 0 until 8) {
+            pOff[i] = rnd.nextFloat() * twoPi
+            val base = pc(pColor[i])
+            val rad = pSize[i] * density
+            planetShaders.add(
+                RadialGradient(
+                    -0.38f * rad, 0f, rad * 1.55f,
+                    intArrayOf(mix(base, Color.WHITE, 0.45f), base, mix(base, Color.BLACK, 0.75f)),
+                    floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
+                )
+            )
+        }
+        for (i in 0 until beltN) {
+            beltR[i] = 0.425f + rnd.nextFloat() * 0.05f
+            beltA[i] = rnd.nextFloat() * twoPi
         }
     }
 
@@ -1171,9 +1645,8 @@ class GalaxyBackgroundView(context: Context) : View(context) {
         }
     }
 
-    private fun pc(hex: String): Int = Color.parseColor(hex)
-
-    fun applyDark(d: Boolean) {
+    fun applyMode(m: Int, d: Boolean) {
+        mode = m
         isDarkTheme = d
         rebuild()
         invalidate()
@@ -1183,44 +1656,101 @@ class GalaxyBackgroundView(context: Context) : View(context) {
         val w = width
         val h = height
         if (w == 0 || h == 0) return
-        val bg = if (isDarkTheme) {
-            intArrayOf(pc("#000004"), pc("#04021A"), pc("#0A0524"))
-        } else {
-            intArrayOf(pc("#0B0F3B"), pc("#2A0B6B"), pc("#5B1A8F"))
-        }
-        basePaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(), bg, null, Shader.TileMode.CLAMP)
+        val wf = w.toFloat()
+        val hf = h.toFloat()
 
-        blobR = maxOf(w, h) * 0.42f
-        val cols = if (isDarkTheme) listOf("#3A0CA3", "#7209B7", "#0B3D91", "#F72585")
-        else listOf("#4CC9F0", "#F72585", "#B5179E", "#7209B7")
-        val alphas = if (isDarkTheme) intArrayOf(100, 80, 90, 45) else intArrayOf(120, 110, 130, 120)
-        blobShaders = cols.mapIndexed { i, hex ->
-            val c = pc(hex)
+        val bg = when {
+            mode == 0 && isDarkTheme -> intArrayOf(pc("#000003"), pc("#03020F"), pc("#07041A"))
+            mode == 0 -> intArrayOf(pc("#050A2E"), pc("#14093F"), pc("#2A1058"))
+            isDarkTheme -> intArrayOf(pc("#000002"), pc("#010108"), pc("#02030F"))
+            else -> intArrayOf(pc("#02061F"), pc("#08123A"), pc("#0E1B52"))
+        }
+        basePaint.shader = LinearGradient(0f, 0f, 0f, hf, bg, null, Shader.TileMode.CLAMP)
+
+        // Milky Way band glow and dust lanes
+        val bandH = hf * 0.30f
+        val ba = (if (mode == 0) 1f else 0.55f) * (if (isDarkTheme) 0.8f else 1f)
+        bandShader = LinearGradient(
+            0f, -bandH / 2f, 0f, bandH / 2f,
+            intArrayOf(
+                Color.argb(0, 150, 170, 255),
+                Color.argb((46 * ba).toInt(), 160, 180, 255),
+                Color.argb((86 * ba).toInt(), 255, 236, 214),
+                Color.argb((46 * ba).toInt(), 160, 180, 255),
+                Color.argb(0, 150, 170, 255)
+            ),
+            floatArrayOf(0f, 0.28f, 0.5f, 0.72f, 1f), Shader.TileMode.CLAMP
+        )
+        dustBase = wf * 0.22f
+        dustShader = RadialGradient(
+            0f, 0f, dustBase,
+            intArrayOf(Color.argb(120, 0, 0, 0), Color.argb(0, 0, 0, 0)), null, Shader.TileMode.CLAMP
+        )
+
+        // Nebula clouds
+        val maxWH = maxOf(wf, hf)
+        val na = if (isDarkTheme) 0.7f else 1f
+        cloudShaders = (0 until cloudCount).map { i ->
+            val c = pc(cloudHex[i])
+            cloudRad[i] = maxWH * cloudRf[i]
             RadialGradient(
-                0f, 0f, blobR,
+                0f, 0f, cloudRad[i],
                 intArrayOf(
-                    Color.argb(alphas[i], Color.red(c), Color.green(c), Color.blue(c)),
+                    Color.argb((cloudAlpha[i] * na).toInt(), Color.red(c), Color.green(c), Color.blue(c)),
+                    Color.argb(0, Color.red(c), Color.green(c), Color.blue(c))
+                ),
+                null, Shader.TileMode.CLAMP
+            )
+        }
+        cloudShaders2 = (0 until cloudCount).map { i ->
+            val c = pc(cloudHex[i])
+            RadialGradient(
+                0f, 0f, cloudRad[i] * 0.55f,
+                intArrayOf(
+                    Color.argb(minOf(255, (cloudAlpha[i] * na * 1.4f).toInt()), Color.red(c), Color.green(c), Color.blue(c)),
                     Color.argb(0, Color.red(c), Color.green(c), Color.blue(c))
                 ),
                 null, Shader.TileMode.CLAMP
             )
         }
 
-        val cx = w * 0.5f
-        val cy = h * 0.62f
-        val gR = w * 0.55f
+        // Spiral galaxy glow
+        galCx = wf * 0.5f
+        galCy = hf * 0.68f
+        galR = wf * 0.52f
         val k = if (isDarkTheme) 0.85f else 1f
         glowPaint.shader = RadialGradient(
-            cx, cy, gR * 0.30f,
-            intArrayOf(Color.argb((230 * k).toInt(), 255, 244, 224), Color.argb((110 * k).toInt(), 249, 168, 212), 0),
-            floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP
+            galCx, galCy, galR * 0.34f,
+            intArrayOf(
+                Color.argb((235 * k).toInt(), 255, 240, 210),
+                Color.argb((120 * k).toInt(), 255, 205, 140),
+                Color.argb(0, 255, 160, 90)
+            ),
+            floatArrayOf(0f, 0.4f, 1f), Shader.TileMode.CLAMP
         )
         haloPaint.shader = RadialGradient(
-            cx, cy, gR,
-            intArrayOf(Color.argb((70 * k).toInt(), 150, 100, 255), Color.argb((25 * k).toInt(), 90, 60, 200), 0),
+            galCx, galCy, galR * 1.05f,
+            intArrayOf(
+                Color.argb((80 * k).toInt(), 150, 120, 255),
+                Color.argb((34 * k).toInt(), 110, 80, 220),
+                Color.argb(0, 80, 60, 200)
+            ),
             floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
         )
-        for (g in 0 until 3) dotPaints[g].strokeWidth = 2.2f * density
+        for (g in 0 until 4) gPaints[g].strokeWidth = (if (g == 0) 2.6f else 2.0f) * density
+
+        // Sun
+        sunR = wf * 0.075f
+        sunCore = RadialGradient(
+            0f, 0f, sunR,
+            intArrayOf(pc("#FFFFFF"), pc("#FFE9A0"), pc("#FF9A1F")),
+            floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP
+        )
+        sunCorona = RadialGradient(
+            0f, 0f, sunR * 3.6f,
+            intArrayOf(Color.argb(210, 255, 180, 70), Color.argb(80, 255, 120, 24), Color.argb(0, 255, 90, 0)),
+            floatArrayOf(0.2f, 0.45f, 1f), Shader.TileMode.CLAMP
+        )
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -1243,65 +1773,224 @@ class GalaxyBackgroundView(context: Context) : View(context) {
         val h = height.toFloat()
         val frac = phase / twoPi
         canvas.drawRect(0f, 0f, w, h, basePaint)
+        if (mode == 0) {
+            drawNebulae(canvas, w, h)
+            drawBand(canvas, w, h, frac)
+            drawStars(canvas, w, h, frac)
+            drawSpiral(canvas, w, h)
+            drawDistant(canvas, w, h)
+        } else {
+            drawBand(canvas, w, h, frac)
+            drawStars(canvas, w, h, frac)
+            drawSolar(canvas, w, h)
+        }
+        drawMeteors(canvas, w, h, frac)
+    }
 
-        // Nebula clouds
-        for (i in blobShaders.indices) {
+    private fun drawNebulae(c: Canvas, w: Float, h: Float) {
+        for (i in cloudShaders.indices) {
             val kx = (i % 3) + 1
             val ky = ((i + 1) % 3) + 1
-            val x = w * (0.5f + 0.38f * sin(phase * kx + i * 1.7f))
-            val y = h * (0.5f + 0.38f * cos(phase * ky + i * 2.3f))
-            blobPaint.shader = blobShaders[i]
-            canvas.save()
-            canvas.translate(x, y)
-            canvas.drawCircle(0f, 0f, blobR, blobPaint)
-            canvas.restore()
+            val x = w * (cloudX[i] + 0.05f * sin(phase * kx + i * 1.3f))
+            val y = h * (cloudY[i] + 0.04f * cos(phase * ky + i * 2.1f))
+            c.save()
+            c.translate(x, y)
+            shaderPaint.shader = cloudShaders[i]
+            c.drawCircle(0f, 0f, cloudRad[i], shaderPaint)
+            c.translate(cloudRad[i] * 0.3f, -cloudRad[i] * 0.2f)
+            shaderPaint.shader = cloudShaders2[i]
+            c.drawCircle(0f, 0f, cloudRad[i] * 0.55f, shaderPaint)
+            c.restore()
         }
+    }
 
-        // Twinkling, drifting stars
+    private fun drawBand(c: Canvas, w: Float, h: Float, frac: Float) {
+        val span = w * 3.2f
+        val bandH = h * 0.30f
+        c.save()
+        c.translate(w * 0.5f, h * 0.40f)
+        c.rotate(-32f)
+        shaderPaint.shader = bandShader
+        c.drawRect(-span / 2f, -bandH / 2f, span / 2f, bandH / 2f, shaderPaint)
+        var n0 = 0
+        var n1 = 0
+        for (i in 0 until bandCount) {
+            val x = (((bandX[i] + frac) % 1f) - 0.5f) * span
+            val y = bandY[i] * bandH * 0.5f
+            if (i % 2 == 0) {
+                bandPts[0][n0++] = x
+                bandPts[0][n0++] = y
+            } else {
+                bandPts[1][n1++] = x
+                bandPts[1][n1++] = y
+            }
+        }
+        c.drawPoints(bandPts[0], 0, n0, bandPaints[0])
+        c.drawPoints(bandPts[1], 0, n1, bandPaints[1])
+        shaderPaint.shader = dustShader
+        for (i in 0 until dustCount) {
+            val x = (((dustX[i] + frac) % 1f) - 0.5f) * span
+            val y = dustY[i] * bandH * 0.6f
+            c.save()
+            c.translate(x, y)
+            c.scale(dustS[i], dustS[i] * 0.35f)
+            c.drawCircle(0f, 0f, dustBase, shaderPaint)
+            c.restore()
+        }
+        c.restore()
+    }
+
+    private fun drawStars(c: Canvas, w: Float, h: Float, frac: Float) {
         for (i in 0 until starCount) {
             val x = starX[i] * w
             val y = ((starY[i] + frac * starLayer[i]) % 1f) * h
-            val twinkle = 0.55f + 0.45f * sin(phase * starTw[i] + starOff[i])
-            starPaint.color = starColor[i]
-            starPaint.alpha = (starAlpha[i] * twinkle).toInt().coerceIn(0, 255)
-            canvas.drawCircle(x, y, starSize[i] * density, starPaint)
-        }
-
-        // Rotating spiral galaxy
-        val cx = w * 0.5f
-        val cy = h * 0.62f
-        val gR = w * 0.55f
-        canvas.save()
-        canvas.rotate(-22f, cx, cy)
-        canvas.drawCircle(cx, cy, gR, haloPaint)
-        val ang = phase * 3f
-        var c0 = 0
-        var c1 = 0
-        var c2 = 0
-        for (i in 0 until dotN) {
-            val a = dotT[i] + ang
-            val x = cx + gR * dotR[i] * cos(a)
-            val y = cy + gR * dotR[i] * sin(a) * 0.38f
-            when (i % 3) {
-                0 -> {
-                    pts[0][c0++] = x
-                    pts[0][c0++] = y
-                }
-                1 -> {
-                    pts[1][c1++] = x
-                    pts[1][c1++] = y
-                }
-                else -> {
-                    pts[2][c2++] = x
-                    pts[2][c2++] = y
-                }
+            val tw = 0.6f + 0.4f * sin(phase * starTw[i] + starOff[i])
+            val r = starSize[i] * density * 0.6f
+            val a = (starAlpha[i] * tw).toInt().coerceIn(0, 255)
+            if (starBright[i]) {
+                fillPaint.color = starColor[i]
+                fillPaint.alpha = (a * 0.18f).toInt()
+                c.drawCircle(x, y, r * 3.4f, fillPaint)
+                linePaint.color = starColor[i]
+                linePaint.alpha = (a * 0.55f).toInt()
+                linePaint.strokeWidth = 0.8f * density
+                c.drawLine(x - r * 7f, y, x + r * 7f, y, linePaint)
+                c.drawLine(x, y - r * 7f, x, y + r * 7f, linePaint)
             }
+            fillPaint.color = starColor[i]
+            fillPaint.alpha = a
+            c.drawCircle(x, y, r, fillPaint)
         }
-        for (g in 0 until 3) canvas.drawPoints(pts[g], 0, dotN / 3 * 2, dotPaints[g])
-        canvas.drawCircle(cx, cy, gR * 0.30f, glowPaint)
-        canvas.restore()
+    }
 
-        // Shooting stars
+    private fun drawSpiral(c: Canvas, w: Float, h: Float) {
+        c.save()
+        c.rotate(-24f, galCx, galCy)
+        c.drawCircle(galCx, galCy, galR * 1.05f, haloPaint)
+        gCnt.fill(0)
+        for (i in 0 until dotN) {
+            val a = dotT[i] + phase
+            val rr = galR * dotR[i]
+            val x = galCx + rr * cos(a)
+            val y = galCy + rr * sin(a) * dotFlat[i]
+            val g = dotGrp[i]
+            val arr = gPts[g]
+            arr[gCnt[g]++] = x
+            arr[gCnt[g]++] = y
+        }
+        for (g in 0 until 4) c.drawPoints(gPts[g], 0, gCnt[g], gPaints[g])
+        c.drawCircle(galCx, galCy, galR * 0.34f, glowPaint)
+        c.restore()
+    }
+
+    private fun drawDistant(c: Canvas, w: Float, h: Float) {
+        for (i in 0 until 4) {
+            c.save()
+            c.translate(w * dgX[i], h * dgY[i])
+            c.rotate(dgRot[i])
+            c.scale(dgSize[i], dgSize[i] * 0.4f)
+            shaderPaint.shader = if (i % 2 == 0) distantWarm else distantCool
+            c.drawCircle(0f, 0f, distantR, shaderPaint)
+            c.restore()
+        }
+    }
+
+    private fun drawSolar(c: Canvas, w: Float, h: Float) {
+        val cx = w * 0.5f
+        val cy = h * 0.52f
+        c.save()
+        c.rotate(-16f, cx, cy)
+
+        // orbits
+        linePaint.color = Color.WHITE
+        linePaint.alpha = if (isDarkTheme) 30 else 45
+        linePaint.strokeWidth = 0.8f * density
+        for (i in 0 until 8) {
+            val rx = w * pOrbit[i]
+            rect.set(cx - rx, cy - rx * 0.40f, cx + rx, cy + rx * 0.40f)
+            c.drawOval(rect, linePaint)
+        }
+
+        // asteroid belt
+        val bs = phase * 5f
+        beltPaint.strokeWidth = 1.6f * density
+        for (i in 0 until beltN) {
+            val a = beltA[i] + bs
+            val rr = w * beltR[i]
+            beltPts[i * 2] = cx + rr * cos(a)
+            beltPts[i * 2 + 1] = cy + rr * 0.40f * sin(a)
+        }
+        c.drawPoints(beltPts, 0, beltN * 2, beltPaint)
+
+        // planets behind the sun, then the sun, then planets in front
+        for (i in 0 until 8) {
+            if (sin(pOff[i] + phase * pK[i]) < 0f) drawPlanet(c, i, cx, cy, w)
+        }
+        val pulse = 1f + 0.04f * sin(phase * 8f)
+        c.save()
+        c.translate(cx, cy)
+        c.scale(pulse, pulse)
+        shaderPaint.shader = sunCorona
+        c.drawCircle(0f, 0f, sunR * 3.6f, shaderPaint)
+        shaderPaint.shader = sunCore
+        c.drawCircle(0f, 0f, sunR, shaderPaint)
+        c.restore()
+        for (i in 0 until 8) {
+            if (sin(pOff[i] + phase * pK[i]) >= 0f) drawPlanet(c, i, cx, cy, w)
+        }
+        c.restore()
+    }
+
+    private fun drawPlanet(c: Canvas, i: Int, cx: Float, cy: Float, w: Float) {
+        val a = pOff[i] + phase * pK[i]
+        val sa = sin(a)
+        val rx = w * pOrbit[i]
+        val px = cx + rx * cos(a)
+        val py = cy + rx * 0.40f * sa
+        val s = 1f + 0.14f * sa
+        val base = pSize[i] * density
+        val r = base * s
+        val away = Math.toDegrees(Math.atan2((py - cy).toDouble(), (px - cx).toDouble())).toFloat()
+
+        if (i == 5) {
+            c.save()
+            c.translate(px, py)
+            c.rotate(-18f)
+            rect.set(-2.2f * r, -0.8f * r, 2.2f * r, 0.8f * r)
+            ringPaint.strokeWidth = r * 0.5f
+            c.drawArc(rect, 180f, 180f, false, ringPaint)
+            c.restore()
+        }
+        if (i == 2) {
+            fillPaint.color = pc("#6AA8FF")
+            fillPaint.alpha = 55
+            c.drawCircle(px, py, r * 1.35f, fillPaint)
+        }
+        c.save()
+        c.translate(px, py)
+        c.rotate(away)
+        c.scale(s, s)
+        shaderPaint.shader = planetShaders[i]
+        c.drawCircle(0f, 0f, base, shaderPaint)
+        c.restore()
+        if (i == 5) {
+            c.save()
+            c.translate(px, py)
+            c.rotate(-18f)
+            rect.set(-2.2f * r, -0.8f * r, 2.2f * r, 0.8f * r)
+            ringPaint.strokeWidth = r * 0.5f
+            c.drawArc(rect, 0f, 180f, false, ringPaint)
+            c.restore()
+        }
+        if (i == 2) {
+            val ma = phase * 36f
+            fillPaint.color = pc("#CFCFCF")
+            fillPaint.alpha = 230
+            c.drawCircle(px + 11f * density * cos(ma), py + 5f * density * sin(ma), 1.8f * density * s, fillPaint)
+        }
+    }
+
+    private fun drawMeteors(c: Canvas, w: Float, h: Float, frac: Float) {
         for (m in 0 until 8) {
             val start = (m / 8f + 0.02f * (m % 3)) % 1f
             val t = (frac - start + 1f) % 1f
@@ -1313,12 +2002,21 @@ class GalaxyBackgroundView(context: Context) : View(context) {
                 val dy = h * 0.12f
                 val hx = x0 + dx * p
                 val hy = y0 + dy * p
-                val tx = hx - dx * 0.35f
-                val ty = hy - dy * 0.35f
-                meteorPaint.color = Color.WHITE
-                meteorPaint.alpha = (sin(p * PI.toFloat()) * 255f).toInt().coerceIn(0, 255)
-                meteorPaint.strokeWidth = 2.5f * density
-                canvas.drawLine(tx, ty, hx, hy, meteorPaint)
+                val fade = sin(p * PI.toFloat())
+                for (j in 0 until 6) {
+                    val f0 = j / 6f
+                    val f1 = (j + 1) / 6f
+                    linePaint.color = Color.WHITE
+                    linePaint.alpha = (fade * 255f * (1f - f0)).toInt().coerceIn(0, 255)
+                    linePaint.strokeWidth = (2.6f - 1.6f * f0) * density
+                    c.drawLine(
+                        hx - dx * 0.35f * f1, hy - dy * 0.35f * f1,
+                        hx - dx * 0.35f * f0, hy - dy * 0.35f * f0, linePaint
+                    )
+                }
+                fillPaint.color = Color.WHITE
+                fillPaint.alpha = (fade * 255f).toInt().coerceIn(0, 255)
+                c.drawCircle(hx, hy, 2f * density, fillPaint)
             }
         }
     }
