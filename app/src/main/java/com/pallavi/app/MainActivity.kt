@@ -10,6 +10,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.PictureInPictureParams
 import android.app.Service
 import android.content.ComponentName
 import android.content.ContentUris
@@ -20,6 +21,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -42,6 +44,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.text.TextUtils
 import android.text.format.Formatter
+import android.util.Rational
 import android.util.Size
 import android.view.Gravity
 import android.view.View
@@ -276,6 +279,8 @@ class MainActivity : Activity() {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var playerBox: FrameLayout? = null
     private var playerView: PlayerView? = null
+    private var playerBar: View? = null
+    private var popBtn: Button? = null
     private var currentIsVideo = false
 
     private fun dpi(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -1034,27 +1039,77 @@ class MainActivity : Activity() {
                 val box = FrameLayout(this)
                 box.setBackgroundColor(Color.BLACK)
                 box.addView(pv, FrameLayout.LayoutParams(MATCH, MATCH))
+                val barRow = LinearLayout(this)
+                barRow.orientation = LinearLayout.HORIZONTAL
                 val close = Button(this)
                 close.text = "Close"
                 close.setTextColor(Color.WHITE)
                 close.background = glass(14, "#66000000", "#88FFFFFF")
                 close.setPadding(dpi(14), dpi(8), dpi(14), dpi(8))
                 close.setOnClickListener { closePlayer() }
+                val pop = Button(this)
+                pop.text = "Pop-up"
+                pop.setTextColor(Color.WHITE)
+                pop.background = glass(14, "#66000000", "#88FFFFFF")
+                pop.setPadding(dpi(14), dpi(8), dpi(14), dpi(8))
+                pop.setOnClickListener { enterPopup() }
+                val popLp = LinearLayout.LayoutParams(WRAP, WRAP)
+                popLp.setMargins(dpi(8), 0, 0, 0)
+                barRow.addView(close, LinearLayout.LayoutParams(WRAP, WRAP))
+                barRow.addView(pop, popLp)
                 val lp = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START)
                 lp.setMargins(dpi(12), dpi(28), 0, 0)
-                box.addView(close, lp)
+                box.addView(barRow, lp)
+                playerBar = barRow
+                popBtn = pop
                 findViewById<ViewGroup>(android.R.id.content).addView(box, ViewGroup.LayoutParams(MATCH, MATCH))
                 playerView = pv
                 playerBox = box
             }
             val pv = playerView!!
             pv.player = mc
+            popBtn?.visibility = if (video) View.VISIBLE else View.GONE
             pv.controllerShowTimeoutMs = if (video) 3000 else 0
             pv.showController()
             playerBox!!.visibility = View.VISIBLE
         } catch (e: Throwable) {
             Toast.makeText(this, "Player error: " + e.message, Toast.LENGTH_LONG).show()
         }
+    }
+
+    // Pop-up player: video keeps playing in a small floating window over other apps
+    private fun enterPopup() {
+        if (!currentIsVideo) {
+            Toast.makeText(this, "Pop-up works for videos", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+                .build()
+            enterPictureInPictureMode(params)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Pop-up is not supported on this phone", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (playerBox?.visibility == View.VISIBLE && currentIsVideo && controller?.isPlaying == true) {
+            enterPopup()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        playerBar?.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+        playerView?.useController = !isInPictureInPictureMode
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // the pop-up window was dismissed: stop the video
+        if (isInPictureInPictureMode && currentIsVideo) controller?.pause()
     }
 
     private fun closePlayer() {
