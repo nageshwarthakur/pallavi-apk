@@ -16,7 +16,6 @@
     <application
         android:label="Pallavi"
         android:icon="@mipmap/ic_launcher"
-        android:extractNativeLibs="true"
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
