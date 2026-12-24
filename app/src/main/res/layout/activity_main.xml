@@ -46,7 +46,7 @@
                     android:layout_weight="1"
                     android:hint="Search or paste a link"
                     android:imeOptions="actionSearch"
-                    android:inputType="textUri"
+                    android:inputType="text"
                     android:singleLine="true"
                     android:textColor="#FFFFFF"
                     android:textSize="15sp" />
