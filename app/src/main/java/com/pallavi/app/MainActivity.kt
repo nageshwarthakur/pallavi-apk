@@ -47,6 +47,7 @@ import android.text.format.Formatter
 import android.util.Rational
 import android.util.Size
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
@@ -73,6 +74,7 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.exoplayer.ExoPlayer
@@ -168,8 +170,12 @@ class MusicService : MediaSessionService() {
         val player = ExoPlayer.Builder(this)
             .setAudioAttributes(AudioAttributes.DEFAULT, true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK) // keep playing with the screen off
             .build()
-        session = MediaSession.Builder(this, player).build()
+        val openApp = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+        )
+        session = MediaSession.Builder(this, player).setSessionActivity(openApp).build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
@@ -191,6 +197,13 @@ class MusicService : MediaSessionService() {
 
 class MainActivity : Activity() {
 
+    companion object {
+        @Volatile private var busy = false // a download is running
+        private var currentIsVideo = false
+    }
+
+    private var clearHistoryPending = false
+    private var streamRequest = 0
     private val creditName = "Nageshwar_\uAA04"
     private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
     private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -269,7 +282,6 @@ class MainActivity : Activity() {
     private var askedMedia = false
     private var askedNotif = false
     private var ready = false
-    private var busy = false
     private var searching = false
     private var webOpen = false
     private var customView: View? = null
@@ -281,7 +293,6 @@ class MainActivity : Activity() {
     private var playerView: PlayerView? = null
     private var playerBar: View? = null
     private var popBtn: Button? = null
-    private var currentIsVideo = false
 
     private fun dpi(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -388,16 +399,17 @@ class MainActivity : Activity() {
             }
         }
         omniBtn.setOnClickListener { doSearch() }
-        omniBox.setOnEditorActionListener { _, _, _ ->
-            doSearch()
+        omniBox.setOnEditorActionListener { _, _, event ->
+            if (event == null || event.action == KeyEvent.ACTION_DOWN) doSearch()
             true
         }
         nowPlayingBtn.setOnClickListener {
-            val c = controller
-            if (c != null && c.mediaItemCount > 0) {
-                showPlayerOverlay(c, currentIsVideo)
-            } else {
-                Toast.makeText(this, "Nothing is playing", Toast.LENGTH_SHORT).show()
+            withController { c ->
+                if (c.mediaItemCount > 0) {
+                    showPlayerOverlay(c, currentIsVideo)
+                } else {
+                    Toast.makeText(this, "Nothing is playing", Toast.LENGTH_SHORT).show()
+                }
             }
         }
         downloadNowBtn.setOnClickListener {
@@ -411,7 +423,7 @@ class MainActivity : Activity() {
 
         applyTheme()
         selectTab(0)
-        handleIntent(intent)
+        if (savedInstanceState == null) handleIntent(intent)
         showSplash(root)
         requestNotifPermission()
         startEngine()
@@ -420,12 +432,16 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (playerBox?.visibility == View.VISIBLE) closePlayer()
         handleIntent(intent)
     }
 
     override fun onDestroy() {
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controller = null
+        playerView?.player = null
+        (web.parent as? ViewGroup)?.removeView(web)
+        web.destroy()
         super.onDestroy()
     }
 
@@ -618,6 +634,7 @@ class MainActivity : Activity() {
 
     private fun showSplash(root: ViewGroup) {
         val splash = FrameLayout(this)
+        splash.isClickable = true
         val bg = SpaceBackgroundView(this)
         bg.applyMode(themeMode, dark)
         splash.addView(bg, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -676,6 +693,8 @@ class MainActivity : Activity() {
         s.setSupportZoom(true)
         s.builtInZoomControls = true
         s.displayZoomControls = false
+        s.useWideViewPort = true
+        s.loadWithOverviewMode = true
         defaultUa = s.userAgentString
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
@@ -686,7 +705,15 @@ class MainActivity : Activity() {
                 return !(u.startsWith("http://") || u.startsWith("https://"))
             }
 
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                if (url != null && url != "about:blank" && !searchBox.hasFocus()) searchBox.setText(url)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (clearHistoryPending && url != "about:blank") {
+                    clearHistoryPending = false
+                    view?.clearHistory()
+                }
                 if (url != null && url != "about:blank" && !searchBox.hasFocus()) searchBox.setText(url)
             }
         }
@@ -720,19 +747,13 @@ class MainActivity : Activity() {
         btnDesktop.setOnClickListener {
             desktopMode = !desktopMode
             val ws = web.settings
-            if (desktopMode) {
-                ws.userAgentString = desktopUa
-                ws.useWideViewPort = true
-                ws.loadWithOverviewMode = true
-            } else {
-                ws.userAgentString = defaultUa
-            }
+            ws.userAgentString = if (desktopMode) desktopUa else defaultUa
             btnDesktop.text = if (desktopMode) "Mobile" else "Desktop"
             if (webOpen) web.reload()
         }
         goBtn.setOnClickListener { goSearch() }
-        searchBox.setOnEditorActionListener { _, _, _ ->
-            goSearch()
+        searchBox.setOnEditorActionListener { _, _, event ->
+            if (event == null || event.action == KeyEvent.ACTION_DOWN) goSearch()
             true
         }
     }
@@ -779,6 +800,8 @@ class MainActivity : Activity() {
     }
 
     private fun openSite(url: String) {
+        // drop the blank page left behind by the Sites screen
+        if (!webOpen) clearHistoryPending = true
         webOpen = true
         siteHome.visibility = View.GONE
         web.visibility = View.VISIBLE
@@ -789,7 +812,6 @@ class MainActivity : Activity() {
         webOpen = false
         web.visibility = View.GONE
         web.loadUrl("about:blank")
-        web.clearHistory()
         siteHome.visibility = View.VISIBLE
         searchBox.setText("")
     }
@@ -904,7 +926,8 @@ class MainActivity : Activity() {
         val q = omniBox.text.toString().trim()
         if (q.isEmpty()) return
         hideKeyboard(omniBox)
-        val link = extractUrl(q)
+        var link = extractUrl(q)
+        if (Regex("^[\\w-]+(\\.[\\w-]+)+/\\S*$").matches(link)) link = "https://$link"
         if (link.startsWith("http://") || link.startsWith("https://")) {
             showActions(link, "What do you want to do with this link?", null)
             return
@@ -1007,10 +1030,16 @@ class MainActivity : Activity() {
             action(c)
             return
         }
-        val token = SessionToken(this, ComponentName(this, MusicService::class.java))
-        val f = MediaController.Builder(this, token).buildAsync()
-        controllerFuture = f
+        val pending = controllerFuture
+        val f = if (pending != null && !pending.isDone) {
+            pending
+        } else {
+            pending?.let { MediaController.releaseFuture(it) }
+            val token = SessionToken(this, ComponentName(this, MusicService::class.java))
+            MediaController.Builder(this, token).buildAsync().also { controllerFuture = it }
+        }
         f.addListener({
+            if (isDestroyed) return@addListener
             try {
                 val mc = f.get()
                 controller = mc
@@ -1068,6 +1097,8 @@ class MainActivity : Activity() {
             }
             val pv = playerView!!
             pv.player = mc
+            pv.keepScreenOn = video
+            web.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(m){m.pause()})", null)
             popBtn?.visibility = if (video) View.VISIBLE else View.GONE
             pv.controllerShowTimeoutMs = if (video) 3000 else 0
             pv.showController()
@@ -1125,6 +1156,7 @@ class MainActivity : Activity() {
             return
         }
         setStatus("Loading stream...")
+        val request = ++streamRequest
         Thread {
             var direct: String? = null
             var err = ""
@@ -1147,6 +1179,7 @@ class MainActivity : Activity() {
                 }
             }
             runOnUiThread {
+                if (request != streamRequest || isDestroyed) return@runOnUiThread
                 val d = direct
                 if (d == null) {
                     setStatus("Could not stream this one. Try Download instead. $err")
@@ -1343,8 +1376,7 @@ class MainActivity : Activity() {
         req.addOption("--retries", "3")
         req.addOption("--socket-timeout", "30")
         req.addOption("-N", "8")
-        req.addOption("--throttled-rate", "200K")
-        req.addOption("-o", tmp.absolutePath + "/%(title).80s.%(ext)s")
+        req.addOption("-o", tmp.absolutePath + "/%(title).150B.%(ext)s")
 
         if (attempt >= 1) {
             req.addOption("--extractor-args", "youtube:player_client=tv,android_vr")
@@ -1403,6 +1435,7 @@ class MainActivity : Activity() {
         Thread {
             var lastError = "Unknown error"
             var done = false
+            var files: List<File> = emptyList()
             var lastNotif = 0L
             var lastP = -1
             for (attempt in 0..2) {
@@ -1434,18 +1467,24 @@ class MainActivity : Activity() {
                         ?.filter { it.isFile && it.extension.lowercase() !in skip }
                         ?: emptyList()
                     if (found.isEmpty()) throw Exception("No file was downloaded")
-                    runOnUiThread { setStatus("Saving file...") }
-                    found.forEach {
-                        saveToDownloads(it)
-                        it.delete()
-                    }
-                    done = true
+                    files = found
                     break
                 } catch (e: Exception) {
                     val msg = e.message ?: "Unknown error"
                     lastError = msg.lines().lastOrNull { it.startsWith("ERROR") } ?: msg.take(300)
                 }
             }
+            // saving is outside the retry loop, so a save error doesn't download (or save) again
+            if (files.isNotEmpty()) {
+                runOnUiThread { setStatus("Saving file...") }
+                try {
+                    files.forEach { saveToDownloads(it) }
+                    done = true
+                } catch (e: Exception) {
+                    lastError = "Could not save the file: ${e.message}"
+                }
+            }
+            tmp.deleteRecursively()
             runOnUiThread {
                 stopService(Intent(this, DownloadService::class.java))
                 busy = false
@@ -1475,10 +1514,18 @@ class MainActivity : Activity() {
             put(MediaStore.Downloads.DISPLAY_NAME, file.name)
             put(MediaStore.Downloads.MIME_TYPE, mime)
             put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Pallavi")
+            put(MediaStore.Downloads.IS_PENDING, 1)
         }
-        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
-        contentResolver.openOutputStream(uri)?.use { out ->
-            file.inputStream().use { it.copyTo(out) }
+        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw Exception("Storage refused the file")
+        try {
+            val out = contentResolver.openOutputStream(uri) ?: throw Exception("Cannot write to storage")
+            out.use { o -> file.inputStream().use { it.copyTo(o) } }
+            val finished = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            contentResolver.update(uri, finished, null, null)
+        } catch (e: Exception) {
+            contentResolver.delete(uri, null, null) // don't leave a broken file behind
+            throw e
         }
     }
 }
