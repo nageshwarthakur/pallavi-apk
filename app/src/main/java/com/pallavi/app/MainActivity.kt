@@ -175,7 +175,27 @@ class MusicService : MediaSessionService() {
         val openApp = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
-        session = MediaSession.Builder(this, player).setSessionActivity(openApp).build()
+        player.addListener(object : androidx.media3.common.Player.Listener {
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                Toast.makeText(applicationContext, "Play error: " + error.errorCodeName, Toast.LENGTH_LONG).show()
+            }
+        })
+        val callback = object : MediaSession.Callback {
+            override fun onAddMediaItems(
+                mediaSession: MediaSession,
+                controller: MediaSession.ControllerInfo,
+                mediaItems: MutableList<MediaItem>
+            ): com.google.common.util.concurrent.ListenableFuture<MutableList<MediaItem>> {
+                val fixed = mediaItems.map {
+                    it.buildUpon().setUri(it.requestMetadata.mediaUri ?: it.localConfiguration?.uri).build()
+                }.toMutableList()
+                return com.google.common.util.concurrent.Futures.immediateFuture(fixed)
+            }
+        }
+        session = MediaSession.Builder(this, player)
+            .setSessionActivity(openApp)
+            .setCallback(callback)
+            .build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
@@ -192,6 +212,46 @@ class MusicService : MediaSessionService() {
         }
         session = null
         super.onDestroy()
+    }
+}
+
+// WebView that does not tell the page when the app goes to background
+class BgWebView @JvmOverloads constructor(ctx: Context, attrs: android.util.AttributeSet? = null) : WebView(ctx, attrs) {
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(View.VISIBLE)
+    }
+}
+
+// Keeps the app alive while the browser video plays in background
+class WebPlayService : Service() {
+    companion object { var control: ((String) -> Unit)? = null }
+
+    private fun button(code: Int, icon: Int, label: String, act: String): Notification.Action {
+        val pi = PendingIntent.getService(
+            this, code, Intent(this, WebPlayService::class.java).setAction(act), PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this, icon), label, pi).build()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            android.app.NotificationChannel("web", "Background play", NotificationManager.IMPORTANCE_LOW)
+        )
+        val open = PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val n = Notification.Builder(this, "web")
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("Pallavi is playing")
+            .setContentIntent(open)
+            .addAction(button(2, android.R.drawable.ic_media_pause, "Play / Pause", "toggle"))
+            .addAction(button(3, android.R.drawable.ic_menu_close_clear_cancel, "Stop", "stop"))
+            .setStyle(Notification.MediaStyle().setShowActionsInCompactView(0, 1))
+            .build()
+        startForeground(77, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        intent?.action?.let { control?.invoke(it) }
+        if (intent?.action == "stop") stopSelf()
+        return START_NOT_STICKY
     }
 }
 
@@ -306,6 +366,23 @@ class MainActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Crash report: save the error, show it on next launch
+        val crashFile = File(filesDir, "crash.txt")
+        val old = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try { crashFile.writeText(e.stackTraceToString().take(4000)) } catch (x: Exception) {}
+            old?.uncaughtException(t, e)
+        }
+        if (crashFile.exists()) {
+            val report = crashFile.readText()
+            crashFile.delete()
+            AlertDialog.Builder(this).setTitle("Last crash").setMessage(report)
+                .setPositiveButton("Copy") { _, _ ->
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("crash", report))
+                }
+                .setNegativeButton("Close", null).show()
+        }
         setContentView(R.layout.activity_main)
 
         prefs = getSharedPreferences("pallavi", MODE_PRIVATE)
@@ -399,6 +476,7 @@ class MainActivity : Activity() {
             }
         }
         omniBtn.setOnClickListener { doSearch() }
+        setupSuggestions()
         omniBox.setOnEditorActionListener { _, _, event ->
             if (event == null || event.action == KeyEvent.ACTION_DOWN) doSearch()
             true
@@ -441,7 +519,9 @@ class MainActivity : Activity() {
         controller = null
         playerView?.player = null
         (web.parent as? ViewGroup)?.removeView(web)
+        WebPlayService.control = null
         web.destroy()
+        stopService(Intent(this, WebPlayService::class.java))
         super.onDestroy()
     }
 
@@ -490,6 +570,25 @@ class MainActivity : Activity() {
                 openSite(u)
             }
         }
+    }
+
+    private var warnedNotif = false
+
+    // If notifications are off, offer to open the settings page
+    private fun checkNotifEnabled() {
+        if (warnedNotif || getSystemService(NotificationManager::class.java).areNotificationsEnabled()) return
+        warnedNotif = true
+        AlertDialog.Builder(this)
+            .setTitle("Notifications are off")
+            .setMessage("Turn on notifications to see downloads and player controls.")
+            .setPositiveButton("Open settings") { _, _ ->
+                startActivity(
+                    Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
+                )
+            }
+            .setNegativeButton("Later", null)
+            .show()
     }
 
     private fun requestNotifPermission() {
@@ -710,6 +809,7 @@ class MainActivity : Activity() {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                view?.evaluateJavascript("Object.defineProperty(document,'hidden',{get:function(){return false}});Object.defineProperty(document,'visibilityState',{get:function(){return 'visible'}});document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation()},true)", null)
                 if (clearHistoryPending && url != "about:blank") {
                     clearHistoryPending = false
                     view?.clearHistory()
@@ -926,6 +1026,8 @@ class MainActivity : Activity() {
         val q = omniBox.text.toString().trim()
         if (q.isEmpty()) return
         hideKeyboard(omniBox)
+        suggestRequest++
+        suggestPopup?.dismiss()
         var link = extractUrl(q)
         if (Regex("^[\\w-]+(\\.[\\w-]+)+/\\S*$").matches(link)) link = "https://$link"
         if (link.startsWith("http://") || link.startsWith("https://")) {
@@ -944,7 +1046,9 @@ class MainActivity : Activity() {
         Thread {
             var found: List<SearchItem> = emptyList()
             var err = ""
-            for (attempt in 0..1) {
+            try { found = fastSearch(q) } catch (e: Exception) {}
+            // slower yt-dlp search only if the fast one gave nothing
+            if (found.isEmpty()) for (attempt in 0..1) {
                 try {
                     val req = YoutubeDLRequest("ytsearch15:" + q)
                     req.addOption("--flat-playlist")
@@ -970,6 +1074,102 @@ class MainActivity : Activity() {
                 } else {
                     setStatus(if (err.isNotEmpty()) "Search error: " + err else "No results found")
                 }
+            }
+        }.start()
+    }
+
+    // Direct YouTube search request: much faster than starting yt-dlp
+    private fun fastSearch(q: String): List<SearchItem> {
+        val c = java.net.URL("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+            .openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 6000
+        c.readTimeout = 8000
+        c.requestMethod = "POST"
+        c.doOutput = true
+        c.setRequestProperty("Content-Type", "application/json")
+        val client = org.json.JSONObject().put("clientName", "WEB")
+            .put("clientVersion", "2.20241210.00.00").put("hl", "en")
+        val body = org.json.JSONObject()
+            .put("context", org.json.JSONObject().put("client", client)).put("query", q)
+        c.outputStream.use { it.write(body.toString().toByteArray()) }
+        val text = c.inputStream.bufferedReader().use { it.readText() }
+        val list = ArrayList<SearchItem>()
+        fun walk(node: Any?) {
+            if (list.size >= 20) return
+            if (node is org.json.JSONArray) {
+                for (i in 0 until node.length()) walk(node.opt(i))
+            } else if (node is org.json.JSONObject) {
+                val v = node.optJSONObject("videoRenderer")
+                if (v != null) {
+                    fun run(key: String) = v.optJSONObject(key)?.optJSONArray("runs")
+                        ?.optJSONObject(0)?.optString("text") ?: ""
+                    val id = v.optString("videoId")
+                    val len = v.optJSONObject("lengthText")?.optString("simpleText") ?: ""
+                    if (id.isNotEmpty()) list.add(SearchItem(id, run("title"), run("ownerText"), len))
+                } else {
+                    for (k in node.keys()) walk(node.opt(k))
+                }
+            }
+        }
+        walk(org.json.JSONObject(text))
+        return list
+    }
+
+    // ---------- Search suggestions ----------
+
+    private var suggestPopup: android.widget.ListPopupWindow? = null
+    private var suggestRequest = 0
+    private var pickingSuggestion = false
+    private var suggestTask: Runnable? = null
+
+    private fun setupSuggestions() {
+        val popup = android.widget.ListPopupWindow(this)
+        popup.anchorView = omniBox
+        popup.isModal = false
+        popup.inputMethodMode = android.widget.ListPopupWindow.INPUT_METHOD_NEEDED
+        suggestPopup = popup
+        omniBox.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                suggestTask?.let { mainHandler.removeCallbacks(it) }
+                val request = ++suggestRequest
+                val q = s.toString().trim()
+                if (pickingSuggestion || !omniBox.hasFocus() || q.length < 2 || q.startsWith("http")) {
+                    popup.dismiss()
+                    return
+                }
+                val task = Runnable { loadSuggestions(q, request) }
+                suggestTask = task
+                mainHandler.postDelayed(task, 250)
+            }
+        })
+    }
+
+    private fun loadSuggestions(q: String, request: Int) {
+        Thread {
+            val items = try {
+                val u = "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&ie=utf-8&oe=utf-8&q=" +
+                    java.net.URLEncoder.encode(q, "UTF-8")
+                val c = java.net.URL(u).openConnection() as java.net.HttpURLConnection
+                c.connectTimeout = 4000
+                c.readTimeout = 4000
+                val a = org.json.JSONArray(c.inputStream.bufferedReader().use { it.readText() }).getJSONArray(1)
+                List(minOf(a.length(), 6)) { a.getString(it) }
+            } catch (e: Exception) {
+                emptyList<String>()
+            }
+            runOnUiThread {
+                val popup = suggestPopup ?: return@runOnUiThread
+                if (request != suggestRequest || isDestroyed || items.isEmpty()) return@runOnUiThread
+                popup.setAdapter(ArrayAdapter(this, android.R.layout.simple_list_item_1, items))
+                popup.setOnItemClickListener { _, _, pos, _ ->
+                    pickingSuggestion = true
+                    omniBox.setText(items[pos])
+                    pickingSuggestion = false
+                    doSearch()
+                }
+                popup.show()
             }
         }.start()
     }
@@ -1021,7 +1221,9 @@ class MainActivity : Activity() {
     private fun buildItem(uri: Uri, title: String, art: String?): MediaItem {
         val md = MediaMetadata.Builder().setTitle(title)
         if (art != null) md.setArtworkUri(Uri.parse(art))
-        return MediaItem.Builder().setUri(uri).setMediaMetadata(md.build()).build()
+        return MediaItem.Builder().setUri(uri).setMediaMetadata(md.build())
+            .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(uri).build())
+            .build()
     }
 
     private fun withController(action: (MediaController) -> Unit) {
@@ -1056,6 +1258,7 @@ class MainActivity : Activity() {
             mc.prepare()
             mc.play()
             showPlayerOverlay(mc, video)
+            checkNotifEnabled()
         }
     }
 
@@ -1124,10 +1327,64 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------- Browser background play and pop-up ----------
+
+    private var webHome: ViewGroup? = null
+    private var webIndex = 0
+    private var webParams: ViewGroup.LayoutParams? = null
+
+    private fun onWatchPage(): Boolean {
+        val u = web.url ?: return false
+        return currentTab == 1 && webOpen && (u.contains("/watch") || u.contains("/shorts/") || u.contains("youtu.be/"))
+    }
+
+    private fun startWebService() {
+        WebPlayService.control = { act ->
+            val js = if (act == "stop") "document.querySelectorAll('video').forEach(function(v){v.pause()})"
+                else "var v=document.querySelector('video');if(v){v.paused?v.play():v.pause()}"
+            web.evaluateJavascript(js, null)
+        }
+        try { startForegroundService(Intent(this, WebPlayService::class.java)) } catch (e: Exception) {}
+    }
+
+    private fun enterWebPopup() {
+        if (customView == null) {
+            val home = web.parent as? ViewGroup ?: return
+            webHome = home
+            webIndex = home.indexOfChild(web)
+            webParams = web.layoutParams
+            home.removeView(web)
+            findViewById<ViewGroup>(android.R.id.content).addView(web, ViewGroup.LayoutParams(MATCH, MATCH))
+            web.evaluateJavascript("(function(){var s=document.createElement('style');s.id='pip';s.textContent='video{position:fixed!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important;background:#000!important}';document.head.appendChild(s)})()", null)
+        }
+        try {
+            enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build())
+        } catch (e: Exception) {
+            restoreWeb()
+        }
+    }
+
+    private fun restoreWeb() {
+        val home = webHome ?: return
+        (web.parent as? ViewGroup)?.removeView(web)
+        home.addView(web, webIndex, webParams)
+        webHome = null
+        web.evaluateJavascript("var p=document.getElementById('pip');if(p)p.remove()", null)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        stopService(Intent(this, WebPlayService::class.java))
+        if (!isInPictureInPictureMode) restoreWeb()
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         if (playerBox?.visibility == View.VISIBLE && currentIsVideo && controller?.isPlaying == true) {
             enterPopup()
+        } else if (playerBox?.visibility != View.VISIBLE && onWatchPage()) {
+            startWebService()
+            enterWebPopup()
         }
     }
 
@@ -1135,12 +1392,21 @@ class MainActivity : Activity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         playerBar?.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
         playerView?.useController = !isInPictureInPictureMode
+        if (!isInPictureInPictureMode) restoreWeb()
     }
 
     override fun onStop() {
         super.onStop()
         // the pop-up window was dismissed: stop the video
         if (isInPictureInPictureMode && currentIsVideo) controller?.pause()
+        val screenOn = getSystemService(android.os.PowerManager::class.java).isInteractive
+        if (isInPictureInPictureMode && webHome != null && screenOn) {
+            // pop-up was closed by the user
+            web.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause()})", null)
+            stopService(Intent(this, WebPlayService::class.java))
+        } else if (onWatchPage()) {
+            startWebService()
+        }
     }
 
     private fun closePlayer() {
@@ -1375,7 +1641,8 @@ class MainActivity : Activity() {
         req.addOption("--no-playlist")
         req.addOption("--retries", "3")
         req.addOption("--socket-timeout", "30")
-        req.addOption("-N", "8")
+        req.addOption("-N", "16")
+        req.addOption("--http-chunk-size", "10M") // helps against server-side slowdown
         req.addOption("-o", tmp.absolutePath + "/%(title).150B.%(ext)s")
 
         if (attempt >= 1) {
@@ -1425,6 +1692,7 @@ class MainActivity : Activity() {
         busy = true
         bar.progress = 0
         setStatus("Starting $label download...")
+        checkNotifEnabled()
         Notifs.ensureChannels(this)
         try {
             startForegroundService(Intent(this, DownloadService::class.java))
