@@ -488,6 +488,7 @@ class MainActivity : Activity() {
         }
         omniBtn.setOnClickListener { doSearch() }
         setupSuggestions()
+        mainHandler.postDelayed(webWatcher, 2000)
         omniBox.setOnEditorActionListener { _, _, event ->
             if (event == null || event.action == KeyEvent.ACTION_DOWN) doSearch()
             true
@@ -530,6 +531,7 @@ class MainActivity : Activity() {
         controller = null
         playerView?.player = null
         (web.parent as? ViewGroup)?.removeView(web)
+        mainHandler.removeCallbacks(webWatcher)
         WebPlayService.control = null
         web.destroy()
         stopService(Intent(this, WebPlayService::class.java))
@@ -1210,7 +1212,6 @@ class MainActivity : Activity() {
     private fun showActions(url: String, title: String, thumb: String?) {
         val items = arrayOf(
             "Play video",
-            "Play music",
             "Download video",
             "Download music (MP3 with cover)"
         )
@@ -1219,8 +1220,7 @@ class MainActivity : Activity() {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> playStream(url, title, thumb, false)
-                    1 -> playStream(url, title, thumb, true)
-                    2 -> startDownload(url, false)
+                    1 -> startDownload(url, false)
                     else -> startDownload(url, true)
                 }
             }
@@ -1354,6 +1354,26 @@ class MainActivity : Activity() {
         return currentTab == 1 && webOpen && (u.contains("/watch") || u.contains("/shorts/") || u.contains("youtu.be/"))
     }
 
+    private var webWasPlaying = false
+
+    // every 2 seconds: show the notification as soon as a browser video starts playing
+    private val webWatcher: Runnable = object : Runnable {
+        override fun run() {
+            val u = web.url ?: ""
+            if (u.contains("/watch") || u.contains("/shorts/") || u.contains("youtu.be/")) {
+                web.evaluateJavascript("(function(){return Array.prototype.some.call(document.querySelectorAll('video'),function(v){return !v.paused})})()") { result ->
+                    val playing = result == "true"
+                    if (playing && !webWasPlaying) startWebService()
+                    webWasPlaying = playing
+                }
+            } else {
+                webWasPlaying = false
+                stopService(Intent(this@MainActivity, WebPlayService::class.java))
+            }
+            mainHandler.postDelayed(this, 2000)
+        }
+    }
+
     private fun startWebService() {
         WebPlayService.control = { act ->
             val js = if (act == "stop") "document.querySelectorAll('video').forEach(function(v){v.pause()})"
@@ -1410,7 +1430,6 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        stopService(Intent(this, WebPlayService::class.java))
         if (!isInPictureInPictureMode) {
             restoreWeb()
             openPendingWeb()
@@ -1419,12 +1438,8 @@ class MainActivity : Activity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (playerBox?.visibility == View.VISIBLE && currentIsVideo && controller?.isPlaying == true) {
-            enterPopup()
-        } else if (playerBox?.visibility != View.VISIBLE && onWatchPage()) {
-            startWebService()
-            enterWebPopup()
-        }
+        // pop-up opens only from the Pop-up button, never automatically
+        if (playerBox?.visibility != View.VISIBLE && onWatchPage()) startWebService()
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
