@@ -163,11 +163,22 @@ class DownloadService : Service() {
 
 /** Music/video player service: plays in the background and shows the media notification with controls. */
 class MusicService : MediaSessionService() {
+    companion object {
+        // the player must send the same User-Agent that was used to get the stream link
+        val http = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+    }
+
     private var session: MediaSession? = null
 
     override fun onCreate() {
         super.onCreate()
         val player = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(
+                androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                    androidx.media3.datasource.DefaultDataSource.Factory(this, http)
+                )
+            )
             .setAudioAttributes(AudioAttributes.DEFAULT, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK) // keep playing with the screen off
@@ -1355,7 +1366,18 @@ class MainActivity : Activity() {
             webParams = web.layoutParams
             home.removeView(web)
             findViewById<ViewGroup>(android.R.id.content).addView(web, ViewGroup.LayoutParams(MATCH, MATCH))
-            web.evaluateJavascript("(function(){var s=document.createElement('style');s.id='pip';s.textContent='video{position:fixed!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important;background:#000!important}';document.head.appendChild(s)})()", null)
+            web.evaluateJavascript("""(function(){
+                var v=document.querySelector('video'); if(!v) return;
+                var saved=window.__pip=[];
+                function set(e,css){saved.push([e,e.getAttribute('style')]); e.style.cssText+=';'+css;}
+                set(v,'position:fixed!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;object-fit:contain!important;background:#000!important;z-index:2147483647!important');
+                for(var e=v; e && e!==document.body; e=e.parentElement){
+                    var p=e.parentElement;
+                    Array.prototype.forEach.call(p.children,function(c){if(c!==e && c.tagName!=='SCRIPT' && c.tagName!=='STYLE') set(c,'display:none!important');});
+                    set(p,'transform:none!important;filter:none!important;contain:none!important;overflow:visible!important;margin:0!important;padding:0!important;background:#000!important');
+                }
+                window.scrollTo(0,0);
+            })()""", null)
         }
         try {
             enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build())
@@ -1369,7 +1391,7 @@ class MainActivity : Activity() {
         (web.parent as? ViewGroup)?.removeView(web)
         home.addView(web, webIndex, webParams)
         webHome = null
-        web.evaluateJavascript("var p=document.getElementById('pip');if(p)p.remove()", null)
+        web.evaluateJavascript("(window.__pip||[]).reverse().forEach(function(x){if(x[1]===null)x[0].removeAttribute('style');else x[0].setAttribute('style',x[1])});window.__pip=[]", null)
     }
 
     override fun onResume() {
@@ -1425,6 +1447,7 @@ class MainActivity : Activity() {
         val request = ++streamRequest
         Thread {
             var direct: String? = null
+            var agent: String? = null
             var err = ""
             for (attempt in 0..1) {
                 try {
@@ -1434,10 +1457,13 @@ class MainActivity : Activity() {
                         "-f",
                         if (audio) "ba[ext=m4a]/ba/b" else "b[height<=720][ext=mp4]/b[ext=mp4]/b"
                     )
-                    req.addOption("-g")
-                    if (attempt == 1) req.addOption("--extractor-args", "youtube:player_client=tv,android_vr")
+                    req.addOption("--print", "%(url)s")
+                    req.addOption("--print", "%(http_headers.User-Agent)s")
+                    if (attempt == 0) req.addOption("--extractor-args", "youtube:player_client=android_vr")
                     val resp = YoutubeDL.getInstance().execute(req)
-                    direct = resp.out.lines().firstOrNull { it.trim().startsWith("http") }?.trim()
+                    val lines = resp.out.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    direct = lines.firstOrNull { it.startsWith("http") }
+                    agent = lines.lastOrNull { it.startsWith("Mozilla") || it.startsWith("com.google") }
                     if (direct != null) break
                 } catch (e: Exception) {
                     val msg = e.message ?: "Unknown error"
@@ -1451,6 +1477,7 @@ class MainActivity : Activity() {
                     setStatus("Could not stream this one. Try Download instead. $err")
                 } else {
                     setStatus(if (audio) "Playing music" else "Playing video")
+                    MusicService.http.setUserAgent(agent)
                     openPlayer(listOf(buildItem(Uri.parse(d), title, thumb)), 0, !audio)
                 }
             }
