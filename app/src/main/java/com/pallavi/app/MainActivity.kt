@@ -1256,6 +1256,11 @@ class MainActivity : Activity() {
             try {
                 val mc = f.get()
                 controller = mc
+                mc.addListener(object : androidx.media3.common.Player.Listener {
+                    override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                        continueInBrowser(mc)
+                    }
+                })
                 action(mc)
             } catch (e: Exception) {
                 Toast.makeText(this, "Could not start the player", Toast.LENGTH_LONG).show()
@@ -1359,6 +1364,15 @@ class MainActivity : Activity() {
     }
 
     private fun enterWebPopup() {
+        // remember if the video was playing, and resume it if the move to pop-up pauses it
+        web.evaluateJavascript("var v=document.querySelector('video');window.__was=!!(v&&!v.paused)", null)
+        for (wait in longArrayOf(400L, 1200L, 2500L)) {
+            mainHandler.postDelayed({
+                if (!isDestroyed && isInPictureInPictureMode) {
+                    web.evaluateJavascript("var v=document.querySelector('video');if(window.__was&&v&&v.paused)v.play()", null)
+                }
+            }, wait)
+        }
         if (customView == null) {
             val home = web.parent as? ViewGroup ?: return
             webHome = home
@@ -1397,7 +1411,10 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         stopService(Intent(this, WebPlayService::class.java))
-        if (!isInPictureInPictureMode) restoreWeb()
+        if (!isInPictureInPictureMode) {
+            restoreWeb()
+            openPendingWeb()
+        }
     }
 
     override fun onUserLeaveHint() {
@@ -1438,7 +1455,47 @@ class MainActivity : Activity() {
     }
 
     // Play directly inside Pallavi (no YouTube site or app)
+    private var lastStreamUrl: String? = null
+    private var lastStreamTitle: String? = null
+    private var pendingWebUrl: String? = null
+
+    // YouTube stopped the direct link: continue from the same time in the built-in browser
+    private fun continueInBrowser(mc: MediaController) {
+        val url = lastStreamUrl ?: return
+        if (mc.currentMediaItem?.mediaMetadata?.title?.toString() != lastStreamTitle) return
+        if (!url.contains("youtube.com") && !url.contains("youtu.be")) return
+        lastStreamUrl = null
+        val join = if (url.contains("?")) "&" else "?"
+        pendingWebUrl = url + join + "t=" + (mc.currentPosition / 1000) + "s"
+        if (!isInPictureInPictureMode) openPendingWeb()
+    }
+
+    private fun openPendingWeb() {
+        val url = pendingWebUrl ?: return
+        pendingWebUrl = null
+        closePlayer()
+        selectTab(1)
+        openSite(url)
+        setStatus("Playing in browser")
+        for (wait in longArrayOf(1500L, 3000L, 5000L)) {
+            mainHandler.postDelayed({
+                if (!isDestroyed && currentTab == 1) {
+                    web.evaluateJavascript("var v=document.querySelector('video');if(v&&v.paused){v.muted=false;v.play()}", null)
+                }
+            }, wait)
+        }
+    }
+
     private fun playStream(url: String, title: String, thumb: String?, audio: Boolean) {
+        // YouTube blocks direct links after a while, so play its videos in the built-in browser
+        if (url.contains("youtube.com") || url.contains("youtu.be")) {
+            streamRequest++
+            lastStreamUrl = null
+            controller?.pause()
+            pendingWebUrl = url
+            openPendingWeb()
+            return
+        }
         if (!ready) {
             setStatus("Please wait, getting ready...")
             return
@@ -1483,7 +1540,7 @@ class MainActivity : Activity() {
                         // stream inside the built-in browser instead (no download)
                         selectTab(1)
                         openSite(url)
-                        setStatus("Playing in browser")
+                        setStatus("Playing in browser. Reason: " + err.ifEmpty { "no stream link" })
                         // start the video by itself once the page has loaded
                         for (wait in longArrayOf(1500L, 3000L, 5000L)) {
                             mainHandler.postDelayed({
@@ -1498,6 +1555,8 @@ class MainActivity : Activity() {
                 } else {
                     setStatus(if (audio) "Playing music" else "Playing video")
                     MusicService.http.setUserAgent(agent)
+                    lastStreamUrl = url
+                    lastStreamTitle = title
                     openPlayer(listOf(buildItem(l, title, thumb)), 0, !audio)
                 }
             }
