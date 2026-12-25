@@ -1446,42 +1446,80 @@ class MainActivity : Activity() {
         setStatus("Loading stream...")
         val request = ++streamRequest
         Thread {
-            var direct: String? = null
+            var link: Uri? = null
             var agent: String? = null
             var err = ""
-            for (attempt in 0..1) {
+            // 1) try to stream, but only use a link that the server really accepts
+            for (client in listOf("android_vr", "", "tv", "ios")) {
+                if (request != streamRequest) return@Thread
                 try {
                     val req = YoutubeDLRequest(url)
                     req.addOption("--no-playlist")
-                    req.addOption(
-                        "-f",
-                        if (audio) "ba[ext=m4a]/ba/b" else "b[height<=720][ext=mp4]/b[ext=mp4]/b"
-                    )
+                    req.addOption("-f", if (audio) "ba[ext=m4a]/ba/b" else "18/b[height<=720][ext=mp4]/b")
                     req.addOption("--print", "%(url)s")
                     req.addOption("--print", "%(http_headers.User-Agent)s")
-                    if (attempt == 0) req.addOption("--extractor-args", "youtube:player_client=android_vr")
-                    val resp = YoutubeDL.getInstance().execute(req)
-                    val lines = resp.out.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                    direct = lines.firstOrNull { it.startsWith("http") }
-                    agent = lines.lastOrNull { it.startsWith("Mozilla") || it.startsWith("com.google") }
-                    if (direct != null) break
+                    if (client.isNotEmpty()) req.addOption("--extractor-args", "youtube:player_client=$client")
+                    val lines = YoutubeDL.getInstance().execute(req).out.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    val d = lines.firstOrNull { it.startsWith("http") } ?: continue
+                    val ua = lines.lastOrNull { !it.startsWith("http") && it != "NA" }
+                    val code = probe(d, ua)
+                    if (code in 200..299) {
+                        link = Uri.parse(d)
+                        agent = ua
+                        break
+                    }
+                    err = "HTTP $code"
                 } catch (e: Exception) {
-                    val msg = e.message ?: "Unknown error"
-                    err = msg.lines().lastOrNull { it.startsWith("ERROR") } ?: msg.take(200)
+                    err = errorLine(e)
                 }
             }
             runOnUiThread {
                 if (request != streamRequest || isDestroyed) return@runOnUiThread
-                val d = direct
-                if (d == null) {
-                    setStatus("Could not stream this one. Try Download instead. $err")
+                val l = link
+                if (l == null) {
+                    // update yt-dlp again on the next app start
+                    prefs.edit().putLong("lastUpdate", 0L).apply()
+                    if (url.contains("youtube.com") || url.contains("youtu.be")) {
+                        // stream inside the built-in browser instead (no download)
+                        selectTab(1)
+                        openSite(url)
+                        setStatus("Playing in browser")
+                        // start the video by itself once the page has loaded
+                        for (wait in longArrayOf(1500L, 3000L, 5000L)) {
+                            mainHandler.postDelayed({
+                                if (request == streamRequest && !isDestroyed && currentTab == 1) {
+                                    web.evaluateJavascript("var v=document.querySelector('video');if(v&&v.paused){v.muted=false;v.play()}", null)
+                                }
+                            }, wait)
+                        }
+                    } else {
+                        setStatus("Could not stream this one. $err")
+                    }
                 } else {
                     setStatus(if (audio) "Playing music" else "Playing video")
                     MusicService.http.setUserAgent(agent)
-                    openPlayer(listOf(buildItem(Uri.parse(d), title, thumb)), 0, !audio)
+                    openPlayer(listOf(buildItem(l, title, thumb)), 0, !audio)
                 }
             }
         }.start()
+    }
+
+    private fun probe(link: String, agent: String?): Int = try {
+        val c = java.net.URL(link).openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 6000
+        c.readTimeout = 6000
+        if (agent != null) c.setRequestProperty("User-Agent", agent)
+        c.setRequestProperty("Range", "bytes=0-")
+        val code = c.responseCode
+        c.disconnect()
+        code
+    } catch (e: Exception) {
+        0
+    }
+
+    private fun errorLine(e: Exception): String {
+        val msg = e.message ?: "Unknown error"
+        return msg.lines().lastOrNull { it.startsWith("ERROR") } ?: msg.take(200)
     }
 
     // ---------- Library: Music / Videos / Other ----------
